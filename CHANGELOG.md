@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5-beta.51 - 2026-11-29
+
+- Find PDF text in a compact overlay that preserves page layout. Tap the search icon again, tap outside, or press Escape to dismiss it. Picking a result closes the overlay and keeps the match highlighted.
+- Use Search PDFs from an Ink notebook to find text in vault PDFs, including unopened files.
+- Keep Pages controls tappable during touch navigation. Selecting and deleting every page leaves a blank page and can be undone in one step.
+- Remove the extra Ink Notes label above the notebook toolbar and tighten iOS toolbar spacing. Narrow panes wrap the tool groups while keeping full tap targets.
+
+Chrome and Playwright WebKit passed the focused browser tests. The Obsidian iPad app still needs a physical-device retest.
+
 ## 0.1.5-beta.50 - 2026-11-29
 
 - Use Ctrl+F or Cmd+F in an Ink Notes PDF tab to search its text and jump to highlighted matches. Include vault PDFs to search unopened files. Omnisearch can prioritize indexed PDFs when available.
