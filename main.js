@@ -23313,7 +23313,7 @@ function cleanedNotebookFolder(raw) {
 }
 
 // src/view.ts
-var import_obsidian9 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 
 // src/diagnostics.ts
 function intervalStats(intervals) {
@@ -24916,6 +24916,28 @@ function registerDocumentPointerEndEvents(element, register, onEnd) {
     stopMigration == null ? void 0 : stopMigration();
     unbind();
   });
+}
+function containHorizontalTouches(surface) {
+  let contact;
+  surface.addEventListener("touchstart", (event) => {
+    const touch = event.touches.length === 1 ? event.touches[0] : void 0;
+    contact = touch ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, horizontal: false } : void 0;
+  }, { passive: true });
+  surface.addEventListener("touchmove", (event) => {
+    const touch = event.touches.length === 1 ? event.touches[0] : void 0;
+    if (!contact || !touch || touch.identifier !== contact.id) return;
+    const dx = Math.abs(touch.clientX - contact.x), dy = Math.abs(touch.clientY - contact.y);
+    if (dx > 6 && dx > dy) contact.horizontal = true;
+    if (!contact.horizontal) return;
+    event.stopPropagation();
+    if (event.cancelable) event.preventDefault();
+  }, { passive: false });
+  const finish = (event) => {
+    if (contact == null ? void 0 : contact.horizontal) event.stopPropagation();
+    contact = void 0;
+  };
+  surface.addEventListener("touchend", finish, { passive: true });
+  surface.addEventListener("touchcancel", finish, { passive: true });
 }
 
 // src/ink-writing.ts
@@ -32768,11 +32790,6 @@ var RAIL_MIN_WIDTH = 150;
 var RAIL_MAX_WIDTH = 420;
 var RAIL_WIDTH_STORAGE_KEY = "ink-page-rail-width";
 var LEGACY_RAIL_WIDTH_KEYS = ["ink-notes-page-rail-width", "ink-pdf-page-rail-width"];
-function isolateRailTouchGestures(rail) {
-  for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
-    rail.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
-  }
-}
 function storedRailWidth() {
   try {
     for (const key of [RAIL_WIDTH_STORAGE_KEY, ...LEGACY_RAIL_WIDTH_KEYS]) {
@@ -32827,8 +32844,439 @@ function applyRailWidth(rail, width) {
   rail.style.setProperty("--ink-rail-width", `${clamped}px`);
 }
 
-// src/page-tags.ts
+// src/pdf-search.ts
 var import_obsidian8 = require("obsidian");
+
+// src/pdf-text.ts
+function normalizeText(value) {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ");
+}
+var PdfTextPage = class {
+  constructor(content, viewport) {
+    this.viewport = viewport;
+    this.runs = [];
+    const parts = [];
+    let offset = 0;
+    for (const item of content.items) {
+      if (!("str" in item)) continue;
+      if (item.str) {
+        const run = this.textRun(item, content.styles[item.fontName], offset);
+        if (run) this.runs.push(run);
+        parts.push(item.str);
+        offset += item.str.length;
+      }
+      if (item.hasEOL) {
+        parts.push("\n");
+        offset++;
+      }
+    }
+    this.text = parts.join("");
+  }
+  *find(query) {
+    var _a;
+    const needle = normalizeText(query).trim();
+    if (!needle) return;
+    const { text, starts, ends } = (_a = this.index) != null ? _a : this.index = this.buildIndex();
+    let from = 0;
+    for (let index = text.indexOf(needle, from); index !== -1; index = text.indexOf(needle, from)) {
+      const span = { start: starts[index], end: ends[index + needle.length - 1] };
+      yield span;
+      from = index + needle.length;
+      while (from < starts.length && starts[from] < span.end) from++;
+    }
+  }
+  excerpt({ start, end }) {
+    const before = this.text.slice(Math.max(0, start - 36), start).replace(/\s+/g, " ");
+    const after = this.text.slice(end, end + 52).replace(/\s+/g, " ");
+    return {
+      before: start > 36 ? `\u2026${before}` : before.trimStart(),
+      match: this.text.slice(start, end).replace(/\s+/g, " "),
+      after: end + 52 < this.text.length ? `${after}\u2026` : after.trimEnd()
+    };
+  }
+  wordAt(index) {
+    var _a, _b, _c, _d, _e;
+    const Segmenter = Intl.Segmenter;
+    if (!this.words && Segmenter) this.words = new Segmenter(void 0, { granularity: "word" }).segment(this.text);
+    const segment = (_a = this.words) == null ? void 0 : _a.containing(index);
+    if (segment) return { start: segment.index, end: segment.index + segment.segment.length };
+    const left = (_c = (_b = this.text.slice(0, index).match(/[^\s]+$/)) == null ? void 0 : _b[0].length) != null ? _c : 0;
+    const right = (_e = (_d = this.text.slice(index).match(/^[^\s]+/)) == null ? void 0 : _d[0].length) != null ? _e : 1;
+    return { start: index - left, end: index + right };
+  }
+  polygons(range, measure) {
+    const polygons = [];
+    for (const run of this.runs) {
+      if (run.end <= range.start || run.start >= range.end) continue;
+      const first = this.fraction(run, Math.max(run.start, range.start), measure);
+      const last = this.fraction(run, Math.min(run.end, range.end), measure);
+      const start = (run.rtl ? 1 - last : first) * run.advance;
+      const end = (run.rtl ? 1 - first : last) * run.advance;
+      const point = (along, up) => ({
+        x: run.origin.x + run.along.x * along + run.along.y * up,
+        y: run.origin.y + run.along.y * along - run.along.x * up
+      });
+      polygons.push([
+        point(start, run.ascent),
+        point(end, run.ascent),
+        point(end, run.ascent - run.height),
+        point(start, run.ascent - run.height)
+      ]);
+    }
+    return polygons;
+  }
+  hit(point, measure, maxDistance = Infinity) {
+    let nearest;
+    for (const run2 of this.runs) {
+      const dx = point.x - run2.origin.x, dy = point.y - run2.origin.y;
+      const along2 = dx * run2.along.x + dy * run2.along.y;
+      const up = dx * run2.along.y - dy * run2.along.x;
+      const distance3 = Math.hypot(
+        Math.max(0, -along2, along2 - run2.advance),
+        Math.max(0, up - run2.ascent, run2.ascent - run2.height - up)
+      );
+      if (distance3 <= maxDistance && (!nearest || distance3 < nearest.distance)) nearest = { run: run2, along: along2, distance: distance3 };
+    }
+    if (!nearest) return void 0;
+    const { run, along } = nearest;
+    const fraction = run.rtl ? 1 - along / run.advance : along / run.advance;
+    let index = run.start;
+    for (const letter of this.text.slice(run.start, run.end)) {
+      if (this.fraction(run, index + letter.length, measure) > fraction || index + letter.length === run.end) return index;
+      index += letter.length;
+    }
+    return run.start;
+  }
+  fraction(run, index, measure) {
+    if (index <= run.start) return 0;
+    if (index >= run.end) return 1;
+    const total = measure(this.text.slice(run.start, run.end), run.font);
+    return total > 0 ? Math.min(1, measure(this.text.slice(run.start, index), run.font) / total) : (index - run.start) / (run.end - run.start);
+  }
+  textRun(item, style, start) {
+    var _a, _b;
+    const view = this.viewport.transform;
+    if (!view) return void 0;
+    const [a, b, c, d, x, y] = item.transform;
+    const [va, vb, vc, vd, vx, vy] = view;
+    const origin = { x: va * x + vc * y + vx, y: vb * x + vd * y + vy };
+    const rotation = Math.atan2(vb * a + vd * b, va * a + vc * b) + ((style == null ? void 0 : style.vertical) ? Math.PI / 2 : 0);
+    const along = { x: Math.cos(rotation), y: Math.sin(rotation) };
+    const height = Math.hypot(va * c + vc * d, vb * c + vd * d);
+    const advance = ((style == null ? void 0 : style.vertical) ? item.height : item.width) * Math.hypot(va, vb);
+    if (!Number.isFinite(height * advance + origin.x + origin.y) || height <= 0 || advance <= 0) return void 0;
+    const ascent = height * ((_a = style == null ? void 0 : style.ascent) != null ? _a : (style == null ? void 0 : style.descent) !== void 0 ? 1 + style.descent : 0.8);
+    return {
+      start,
+      end: start + item.str.length,
+      origin,
+      along,
+      advance,
+      height,
+      ascent,
+      font: (_b = style == null ? void 0 : style.fontFamily) != null ? _b : "sans-serif",
+      rtl: item.dir === "rtl"
+    };
+  }
+  buildIndex() {
+    let text = "", offset = 0;
+    const starts = [], ends = [];
+    for (const unit of this.text.matchAll(/\s+|[^\s]\p{M}*/gu)) {
+      const value = normalizeText(unit[0]);
+      text += value;
+      for (let index = 0; index < value.length; index++) {
+        starts.push(offset);
+        ends.push(offset + unit[0].length);
+      }
+      offset += unit[0].length;
+    }
+    return { text, starts, ends };
+  }
+};
+
+// src/pdf-search.ts
+async function readPdfPageText(doc, sourceIndex) {
+  var _a;
+  const page = await doc.getPage(sourceIndex + 1);
+  const content = await ((_a = page.getTextContent) == null ? void 0 : _a.call(page));
+  return content ? new PdfTextPage(content, page.getViewport({ scale: 1 })) : null;
+}
+async function openPdfSearchDocument(vault, file, signal, loadedLibrary) {
+  const bytes = await vault.readBinary(file);
+  const library = loadedLibrary != null ? loadedLibrary : await (0, import_obsidian8.loadPdfJs)();
+  if (signal.aborted) throw new Error("PDF search cancelled");
+  const task = library.getDocument({ data: bytes });
+  let closing;
+  const close = () => {
+    var _a, _b;
+    return closing != null ? closing : closing = (_b = (_a = task.destroy) == null ? void 0 : _a.call(task)) != null ? _b : task.promise.then((doc) => doc.destroy());
+  };
+  const stop = () => {
+    void close().catch(() => void 0);
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    const doc = await task.promise;
+    return { pageCount: doc.numPages, readPage: (index) => readPdfPageText(doc, index), close: () => {
+      signal.removeEventListener("abort", stop);
+      return close();
+    } };
+  } catch (error) {
+    signal.removeEventListener("abort", stop);
+    stop();
+    throw error;
+  }
+}
+var SEARCH_LIMIT = 150;
+var SEARCH_DELAY_MS = 200;
+async function scanPdfText(source, path, query, signal, emit) {
+  let hasText = false, failed = false;
+  for (let sourceIndex = 0; !signal.aborted && sourceIndex < source.pageCount; sourceIndex++) {
+    let page;
+    try {
+      page = await source.readPage(sourceIndex);
+    } catch (e) {
+      failed = true;
+      continue;
+    }
+    if (signal.aborted) break;
+    if (!(page == null ? void 0 : page.text.trim())) continue;
+    hasText = true;
+    for (const range of page.find(query)) {
+      if (!emit({ path, sourceIndex, range, excerpt: page.excerpt(range) })) return { failed, hasText };
+    }
+  }
+  return { failed, hasText };
+}
+async function prioritizeVaultPdfs(files, query, host, signal) {
+  const api = host == null ? void 0 : host.omnisearch;
+  if (typeof (api == null ? void 0 : api.search) !== "function" || signal.aborted) return files;
+  let timeout;
+  let stop;
+  try {
+    const deadline = new Promise((resolve) => {
+      stop = () => resolve(null);
+      timeout = setTimeout(stop, 700);
+      signal.addEventListener("abort", stop, { once: true });
+    });
+    const results = await Promise.race([api.search(query), deadline]);
+    if (!Array.isArray(results)) return files;
+    const remaining = new Map(files.map((file) => [file.path, file]));
+    const prioritized = [];
+    for (const result of results) {
+      if (typeof (result == null ? void 0 : result.path) !== "string") continue;
+      const file = remaining.get(result.path);
+      if (!file) continue;
+      prioritized.push(file);
+      remaining.delete(file.path);
+    }
+    return prioritized.concat(Array.from(remaining.values()));
+  } catch (e) {
+    return files;
+  } finally {
+    clearTimeout(timeout);
+    if (stop) signal.removeEventListener("abort", stop);
+  }
+}
+var PdfSearchPanel = class {
+  constructor(parent, toolbar, trigger, context) {
+    this.toolbar = toolbar;
+    this.trigger = trigger;
+    this.context = context;
+    var _a;
+    const id = newId("ink-pdf-search");
+    this.panel = parent.createDiv({ cls: "ink-pdf-search", attr: { id, role: "search", "aria-labelledby": `${id}-name`, hidden: "" } });
+    this.panel.createSpan({ text: "PDF text search", attr: { id: `${id}-name`, hidden: "" } });
+    this.trigger.setAttribute("aria-controls", id);
+    this.trigger.setAttribute("aria-expanded", "false");
+    this.trigger.setAttribute("aria-keyshortcuts", "Control+F Meta+F");
+    const fields = this.panel.createDiv({ cls: "ink-pdf-search-fields" });
+    const labelText = context.current ? "Find in PDF" : "Search vault PDFs";
+    const field = fields.createEl("label", { cls: "ink-pdf-search-field" });
+    (0, import_obsidian8.setIcon)(field.createSpan({ attr: { "aria-hidden": "true" } }), "search");
+    field.createSpan({ text: labelText, attr: { id: `${id}-label`, hidden: "" } });
+    this.input = field.createEl("input", { attr: { type: "search", placeholder: labelText, "aria-labelledby": `${id}-label` } });
+    const close = fields.createEl("button", { cls: "ink-icon-button", attr: { type: "button", "aria-label": "Close PDF search" } });
+    (0, import_obsidian8.setIcon)(close.createSpan({ cls: "ink-button-icon", attr: { "aria-hidden": "true" } }), "x");
+    close.addEventListener("click", () => this.close(true));
+    const meta = this.panel.createDiv({ cls: "ink-pdf-search-meta" });
+    this.status = meta.createDiv({ cls: "ink-pdf-search-status", attr: { role: "status" } });
+    if (context.current) {
+      const label = meta.createEl("label", { cls: "ink-pdf-search-scope" });
+      this.scope = label.createEl("input", { attr: { type: "checkbox" } });
+      label.createSpan({ text: "Include vault PDFs" });
+    }
+    this.results = this.panel.createDiv({ cls: "ink-pdf-search-results" });
+    this.input.addEventListener("input", (event) => {
+      if (!event.isComposing) this.schedule();
+    });
+    this.input.addEventListener("compositionend", () => this.schedule());
+    (_a = this.scope) == null ? void 0 : _a.addEventListener("change", () => this.schedule(0));
+    this.panel.addEventListener("keydown", (event) => this.onKeyDown(event));
+    containHorizontalTouches(this.panel);
+  }
+  toggle() {
+    if (this.panel.hidden) this.open();
+    else this.close(true);
+  }
+  setQuery(query) {
+    this.input.value = query.replace(/\s+/g, " ");
+  }
+  open(query) {
+    const wasHidden = this.panel.hidden;
+    this.panel.hidden = false;
+    this.trigger.setAttribute("aria-expanded", "true");
+    if (query !== void 0) this.setQuery(query);
+    if (wasHidden) this.trackOpenPanel();
+    this.input.focus({ preventScroll: true });
+    this.input.select();
+    if (wasHidden || query !== void 0) this.schedule(0, query !== void 0);
+  }
+  close(focus = false, keepHighlight = false) {
+    var _a, _b, _c, _d;
+    const wasOpen = !this.panel.hidden;
+    this.cancel();
+    (_a = this.openEvents) == null ? void 0 : _a.abort();
+    (_b = this.toolbarObserver) == null ? void 0 : _b.disconnect();
+    this.panel.hidden = true;
+    this.results.replaceChildren();
+    this.status.textContent = "";
+    this.trigger.setAttribute("aria-expanded", "false");
+    if (!keepHighlight) (_d = (_c = this.context).clearHighlight) == null ? void 0 : _d.call(_c);
+    if (focus && wasOpen) this.trigger.focus({ preventScroll: true });
+  }
+  trackOpenPanel() {
+    var _a;
+    const position = () => this.panel.style.setProperty("--ink-search-top", `${this.toolbar.offsetTop + this.toolbar.offsetHeight + 8}px`);
+    position();
+    (_a = this.toolbarObserver) != null ? _a : this.toolbarObserver = new ResizeObserver(position);
+    this.toolbarObserver.observe(this.toolbar);
+    const events = this.openEvents = new AbortController();
+    const dismiss = (event) => {
+      const target = event.target;
+      if (target && !this.panel.contains(target) && !this.trigger.contains(target)) this.close(false, true);
+    };
+    for (const type of ["pointerdown", "touchstart", "focusin"]) {
+      this.panel.ownerDocument.addEventListener(type, dismiss, { capture: true, passive: true, signal: events.signal });
+    }
+  }
+  refresh() {
+    if (!this.panel.hidden) this.schedule(0, false);
+  }
+  cancel() {
+    var _a;
+    clearTimeout(this.timer);
+    (_a = this.request) == null ? void 0 : _a.abort();
+    this.request = void 0;
+  }
+  schedule(delay = SEARCH_DELAY_MS, clearHighlight = true) {
+    var _a, _b;
+    this.cancel();
+    this.results.replaceChildren();
+    this.status.textContent = "";
+    if (clearHighlight) (_b = (_a = this.context).clearHighlight) == null ? void 0 : _b.call(_a);
+    const query = this.input.value.trim();
+    if (!query) return;
+    const request = this.request = new AbortController();
+    this.timer = setTimeout(() => {
+      void this.search(query, request.signal).catch(() => {
+        if (!request.signal.aborted) this.status.textContent = "Could not search PDFs";
+      });
+    }, delay);
+  }
+  async search(query, signal) {
+    var _a, _b, _c;
+    const current = (_b = (_a = this.context).current) == null ? void 0 : _b.call(_a);
+    if (this.context.current && !current) {
+      this.status.textContent = "Waiting for PDF to load";
+      return;
+    }
+    let count = 0, failedFiles = 0;
+    const group = (label) => {
+      let list;
+      return (result) => {
+        if (signal.aborted || count >= SEARCH_LIMIT) return false;
+        if (!list) {
+          const section = this.results.createEl("section");
+          section.createEl("h3", { text: label });
+          list = section.createEl("ul");
+        }
+        count++;
+        const button3 = list.createEl("li").createEl("button", { attr: { type: "button" } });
+        button3.createSpan({ cls: "ink-pdf-search-page", text: `Page ${result.sourceIndex + 1}` });
+        const content = button3.createSpan({ cls: "ink-pdf-search-content" });
+        if (result.path !== (current == null ? void 0 : current.path)) content.createEl("strong", { text: result.path });
+        const excerpt = content.createSpan({ cls: "ink-pdf-search-excerpt" });
+        excerpt.append(result.excerpt.before);
+        excerpt.createEl("mark", { text: result.excerpt.match });
+        excerpt.append(result.excerpt.after);
+        button3.addEventListener("click", () => {
+          this.close(true, true);
+          void this.context.reveal(result, query).catch(() => new import_obsidian8.Notice("Could not open this PDF search result"));
+        });
+        return count < SEARCH_LIMIT;
+      };
+    };
+    let currentHasText = true;
+    if (current) {
+      this.status.textContent = "Searching current PDF\u2026";
+      const report = await scanPdfText(current.source, current.path, query, signal, group("Current PDF"));
+      failedFiles += Number(report.failed);
+      currentHasText = report.hasText;
+    }
+    if (signal.aborted) return;
+    const searchVault = !current || ((_c = this.scope) == null ? void 0 : _c.checked);
+    if (searchVault && count < SEARCH_LIMIT) {
+      this.status.textContent = "Searching vault PDFs\u2026";
+      const files = this.context.vault.getFiles().filter((file) => file.extension.toLowerCase() === "pdf" && file.path !== (current == null ? void 0 : current.path));
+      const ordered = await prioritizeVaultPdfs(files, query, this.panel.ownerDocument.defaultView, signal);
+      const emit = group(current ? "Other PDFs" : "Vault PDFs");
+      for (const file of ordered) {
+        if (signal.aborted || count >= SEARCH_LIMIT) break;
+        let source;
+        try {
+          source = await this.context.openSource(file, signal);
+          const result = await scanPdfText(source, file.path, query, signal, emit);
+          failedFiles += Number(result.failed);
+        } catch (e) {
+          failedFiles++;
+        } finally {
+          if (source == null ? void 0 : source.close) await source.close().catch(() => void 0);
+        }
+      }
+    }
+    if (signal.aborted) return;
+    const summary = count === 0 ? !searchVault && !currentHasText && !failedFiles ? "No searchable text on visible pages" : "No matches. Try a different word or phrase." : `${count}${count === SEARCH_LIMIT ? "+" : ""} ${count === 1 ? "match" : "matches"}`;
+    this.status.textContent = failedFiles ? `${summary}. Some PDF pages could not be read.` : summary;
+  }
+  onKeyDown(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.close(true);
+      return;
+    }
+    if (event.isComposing) return;
+    const buttons = Array.from(this.results.querySelectorAll("button"));
+    const index = buttons.indexOf(event.target);
+    if (event.target === this.input && event.key === "Enter" && buttons[0]) {
+      event.preventDefault();
+      buttons[0].click();
+    } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && (event.target === this.input || index >= 0)) {
+      const next = index + (event.key === "ArrowDown" ? 1 : -1);
+      if (buttons[next]) {
+        event.preventDefault();
+        buttons[next].focus();
+      } else if (index === 0 && next < 0) {
+        event.preventDefault();
+        this.input.focus();
+      }
+    }
+  }
+};
+
+// src/page-tags.ts
+var import_obsidian9 = require("obsidian");
 var PAGE_FLAGS = ["red", "yellow", "green"];
 function pageHasInk(page) {
   var _a, _b, _c, _d;
@@ -32908,7 +33356,7 @@ function openTagPopover(host, anchor, controller) {
       cls: flag === null ? "ink-flag-choice ink-flag-none" : `ink-flag-choice ink-flag-${flag}`,
       attr: { type: "button", "aria-label": label, title: label }
     });
-    (0, import_obsidian8.setIcon)(button3, flag === null ? "flag-off" : "flag");
+    (0, import_obsidian9.setIcon)(button3, flag === null ? "flag-off" : "flag");
     button3.addEventListener("click", () => {
       const page = controller.getPage();
       if (!page || controller.isLocked()) return;
@@ -32941,7 +33389,7 @@ function openTagPopover(host, anchor, controller) {
     }
   });
   const addButton = inputRow.createEl("button", { cls: "ink-icon-button", attr: { type: "button", "aria-label": "Add page tag" } });
-  (0, import_obsidian8.setIcon)(addButton, "plus");
+  (0, import_obsidian9.setIcon)(addButton, "plus");
   addButton.addEventListener("click", commitInput);
   function sync() {
     var _a2, _b2, _c, _d, _e;
@@ -32965,7 +33413,7 @@ function openTagPopover(host, anchor, controller) {
       const chip = tagList.createDiv({ cls: "ink-tag-chip" });
       chip.createSpan({ text: tag, cls: "ink-tag-chip-name" });
       const remove = chip.createEl("button", { cls: "ink-icon-button", attr: { type: "button", "aria-label": `Remove tag ${tag}`, title: "Remove" } });
-      (0, import_obsidian8.setIcon)(remove, "x");
+      (0, import_obsidian9.setIcon)(remove, "x");
       remove.disabled = locked;
       remove.addEventListener("click", () => {
         var _a3;
@@ -34620,7 +35068,19 @@ var InkView = class extends InkWritingView {
     this.store = store;
     this.workers = workers;
     if (toolState) this.useSharedToolState(toolState);
-    this.scope = new import_obsidian9.Scope(this.app.scope);
+    this.scope = new import_obsidian10.Scope(this.app.scope);
+    this.scope.register(["Mod"], "f", () => {
+      if (!this.vaultPdfSearch || this.nativeMenuOpen()) return;
+      this.openPdfSearch();
+      return false;
+    });
+  }
+  configureVaultPdfSearch(context) {
+    this.vaultPdfSearchContext = context;
+  }
+  openPdfSearch() {
+    var _a;
+    (_a = this.vaultPdfSearch) == null ? void 0 : _a.open();
   }
   getViewType() {
     return VIEW_TYPE_INK;
@@ -34644,12 +35104,6 @@ var InkView = class extends InkWritingView {
     this.root.addClass("ink-notes-view");
     this.root.addClass("ink-rail-hidden");
     this.root.removeAttribute("aria-label");
-    this.root.setAttribute("role", "region");
-    this.root.setAttribute("aria-labelledby", this.root.createSpan({
-      cls: "ink-notebook-name",
-      text: "Ink Notes",
-      attr: { id: newId("ink-notebook-region") }
-    }).id);
     this.root.createDiv({ cls: "ink-toolbar", attr: { role: "toolbar", "aria-label": "Ink tools" } });
     this.root.createSpan({ cls: "ink-page-status", attr: { "aria-live": "polite" } });
     this.renderToolbar();
@@ -34662,7 +35116,9 @@ var InkView = class extends InkWritingView {
     this.renderAll();
   }
   async onClose() {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d, _e, _f;
+    (_a = this.vaultPdfSearch) == null ? void 0 : _a.close();
+    this.vaultPdfSearch = void 0;
     this.notebookLoadGeneration += 1;
     this.hideNotebookLoadFeedback();
     this.disposeZoomHud();
@@ -34677,7 +35133,7 @@ var InkView = class extends InkWritingView {
     if (this.thumbnailRefreshFrame !== null) window.cancelAnimationFrame(this.thumbnailRefreshFrame);
     this.thumbnailRefreshFrame = null;
     this.thumbnailWork.dispose();
-    (_a = this.thumbObserver) == null ? void 0 : _a.disconnect();
+    (_b = this.thumbObserver) == null ? void 0 : _b.disconnect();
     this.thumbObserver = null;
     if (this.renderFrame !== null) window.cancelAnimationFrame(this.renderFrame);
     this.renderFrame = null;
@@ -34690,10 +35146,10 @@ var InkView = class extends InkWritingView {
     this.clearSaveTimers();
     this.destroySwipeStage();
     if (this.file && (this.dirtyRevision > this.savedRevision || this.activeSave)) await this.save(this.file);
-    (_c = (_b = this.tiles) == null ? void 0 : _b.setBackend) == null ? void 0 : _c.call(_b, null);
-    (_d = this.workerSession) == null ? void 0 : _d.dispose();
+    (_d = (_c = this.tiles) == null ? void 0 : _c.setBackend) == null ? void 0 : _d.call(_c, null);
+    (_e = this.workerSession) == null ? void 0 : _e.dispose();
     this.workerSession = null;
-    (_e = this.tiles) == null ? void 0 : _e.dispose();
+    (_f = this.tiles) == null ? void 0 : _f.dispose();
     this.viewReady = false;
   }
   async onLoadFile(file) {
@@ -34890,6 +35346,7 @@ var InkView = class extends InkWritingView {
   renderToolbar() {
     const toolbar = this.root.querySelector(".ink-toolbar");
     toolbar.empty();
+    toolbar.toggleClass("ink-ios-toolbar", import_obsidian10.Platform.isIosApp);
     const start = toolbar.createDiv({ cls: "ink-toolbar-start" });
     const navigation = this.addToolbarSection(start, "Pages");
     const toggle = this.addIconButton(navigation, "panel-left", "Pages", () => {
@@ -34904,6 +35361,14 @@ var InkView = class extends InkWritingView {
     this.buildWritingSections(toolbar, start);
     const document_ = this.addToolbarSection(toolbar, "Document");
     this.buildReadingModeButton(document_);
+    if (this.vaultPdfSearchContext) {
+      toolbar.addClass("ink-toolbar-has-search");
+      const search = this.addIconButton(document_, "search", "Search PDFs", () => {
+        var _a;
+        return (_a = this.vaultPdfSearch) == null ? void 0 : _a.toggle();
+      });
+      this.vaultPdfSearch = new PdfSearchPanel(this.root, toolbar, search, this.vaultPdfSearchContext);
+    }
     this.addIconButton(document_, "plus", "Add page", (event) => this.openPageInsertMenu(
       event,
       this.pageIndex,
@@ -34919,16 +35384,16 @@ var InkView = class extends InkWritingView {
     var _a;
     if (!this.file) return;
     if (!notebookHasInk(this.notebook)) {
-      new import_obsidian9.Notice("This notebook has no handwriting to export yet");
+      new import_obsidian10.Notice("This notebook has no handwriting to export yet");
       return;
     }
     try {
       const output = await exportNotebookPdf(this.notebook, this.file.basename, this.canvasLogicalWidth, (_a = this.imageLibrary) == null ? void 0 : _a.bytes, { app: this.app, source: this.file.path });
       const target = exportPathFor(this.file.path, (candidate) => this.app.vault.getAbstractFileByPath(candidate) !== null);
       await this.app.vault.createBinary(target, output.buffer.slice(output.byteOffset, output.byteOffset + output.byteLength));
-      new import_obsidian9.Notice(`Exported ${target}`);
+      new import_obsidian10.Notice(`Exported ${target}`);
     } catch (error) {
-      new import_obsidian9.Notice(`Export failed: ${error instanceof Error ? error.message : String(error)}`);
+      new import_obsidian10.Notice(`Export failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   activeToolButton() {
@@ -34937,7 +35402,7 @@ var InkView = class extends InkWritingView {
   renderCanvas() {
     const workspace = this.root.createDiv({ cls: "ink-workspace" });
     const rail = workspace.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "Notebook pages" } });
-    isolateRailTouchGestures(rail);
+    containHorizontalTouches(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     applyStoredRailWidth(rail);
@@ -35061,14 +35526,14 @@ var InkView = class extends InkWritingView {
         "trash-2",
         "Delete selected pages",
         () => this.deleteSelectedPages(),
-        this.selectedPageIds.size === 0 || this.selectedPageIds.size >= this.notebook.pages.length
+        this.selectedPageIds.size === 0
       );
       this.addIconButton(actions, "x", "Done managing pages", () => this.setPageManagement(false));
     } else {
-      this.addIconButton(actions, "chevron-up", "Move current page up", () => this.moveCurrentPage(-1), this.pageIndex === 0);
-      this.addIconButton(actions, "chevron-down", "Move current page down", () => this.moveCurrentPage(1), this.pageIndex === this.notebook.pages.length - 1);
-      this.addIconButton(actions, "copy", "Duplicate current page", () => this.duplicateCurrentPage());
-      this.addIconButton(actions, "trash-2", "Delete current page", () => this.deleteCurrentPage(), this.notebook.pages.length <= 1);
+      this.addIconButton(actions, "chevron-up", "Move current page up", () => this.moveCurrentPage(-1), this.readingMode || this.pageIndex === 0);
+      this.addIconButton(actions, "chevron-down", "Move current page down", () => this.moveCurrentPage(1), this.readingMode || this.pageIndex === this.notebook.pages.length - 1);
+      this.addIconButton(actions, "copy", "Duplicate current page", () => this.duplicateCurrentPage(), this.readingMode);
+      this.addIconButton(actions, "trash-2", "Delete current page", () => this.deleteCurrentPage(), this.readingMode || this.notebook.pages.length <= 1);
       this.addIconButton(actions, "list-checks", "Manage pages", () => this.setPageManagement(true), this.readingMode);
     }
     const thumbs = rail.createDiv({ cls: "ink-rail-thumbs" });
@@ -35091,7 +35556,7 @@ var InkView = class extends InkWritingView {
         cls: "ink-thumb-tag-button",
         attr: { role: "button", tabindex: "0", "aria-label": `Tag page ${index + 1}`, title: "Tag", "aria-haspopup": "dialog" }
       });
-      (0, import_obsidian9.setIcon)(tagButton, "tag");
+      (0, import_obsidian10.setIcon)(tagButton, "tag");
       tagButton.addEventListener("click", (event) => {
         event.stopPropagation();
         this.openThumbTagPopover(button3);
@@ -35107,7 +35572,7 @@ var InkView = class extends InkWritingView {
         event.preventDefault();
         this.openThumbTagPopover((_a = button3.querySelector(":scope > .ink-thumb-tag-button")) != null ? _a : button3);
       });
-      button3.addEventListener("click", () => this.pageManagement ? this.togglePageSelection(page.id) : this.explicitNavigateToPage(page.id));
+      button3.addEventListener("click", () => this.pageManagement ? this.togglePageSelection(page.id, button3) : this.explicitNavigateToPage(page.id));
       this.scheduleThumbnail(canvas, page);
     });
     mountRailResizer(rail, { onDragEnd: () => {
@@ -35564,7 +36029,7 @@ var InkView = class extends InkWritingView {
     this.refreshCurrentPageThumbnail();
     if (this.externalRefreshPending && this.pendingInkStrokes.length === 0) {
       this.externalRefreshPending = false;
-      void this.reloadFromDisk().catch((error) => new import_obsidian9.Notice(`Ink Notes could not reload: ${error instanceof Error ? error.message : String(error)}`));
+      void this.reloadFromDisk().catch((error) => new import_obsidian10.Notice(`Ink Notes could not reload: ${error instanceof Error ? error.message : String(error)}`));
     }
   }
   onRenderSettledFullQuality() {
@@ -36016,7 +36481,7 @@ var InkView = class extends InkWritingView {
     };
     const text = JSON.stringify(report, null, 2);
     if (toClipboard) {
-      void navigator.clipboard.writeText(text).then(() => new import_obsidian9.Notice("Ink diagnostics copied to the clipboard.")).catch((error) => new import_obsidian9.Notice(`Ink Notes could not copy diagnostics: ${error instanceof Error ? error.message : String(error)}`));
+      void navigator.clipboard.writeText(text).then(() => new import_obsidian10.Notice("Ink diagnostics copied to the clipboard.")).catch((error) => new import_obsidian10.Notice(`Ink Notes could not copy diagnostics: ${error instanceof Error ? error.message : String(error)}`));
       return;
     }
     const blob = new Blob([text], { type: "application/json" });
@@ -36026,7 +36491,7 @@ var InkView = class extends InkWritingView {
     anchor.download = `ink-diagnostics-${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}.json`;
     anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
-    new import_obsidian9.Notice(`Exported ${report.strokes.length} stroke records.`);
+    new import_obsidian10.Notice(`Exported ${report.strokes.length} stroke records.`);
   }
   // ------------------------------------------------------------ page tools
   addPage(index = this.notebook.pages.length) {
@@ -36211,16 +36676,23 @@ var InkView = class extends InkWritingView {
     this.selectedPageIds.clear();
     this.renderPageRail();
   }
-  togglePageSelection(pageId) {
+  togglePageSelection(pageId, button3) {
     if (!this.pageManagement || this.readingMode) return;
     if (this.selectedPageIds.has(pageId)) this.selectedPageIds.delete(pageId);
     else this.selectedPageIds.add(pageId);
-    this.renderPageRail();
+    const selected = this.selectedPageIds.has(pageId);
+    button3.toggleClass("is-selected", selected);
+    button3.setAttribute("aria-pressed", String(selected));
+    button3.setAttribute("aria-selected", String(selected));
+    const count = this.root.querySelector(".ink-rail-count");
+    if (count) count.textContent = `${this.selectedPageIds.size} selected`;
+    const remove = this.root.querySelector('.ink-rail-actions [aria-label="Delete selected pages"]');
+    if (remove) remove.disabled = this.selectedPageIds.size === 0;
   }
   deleteSelectedPages() {
     if (this.readingMode || !this.pageManagement) return;
     const selected = new Set(this.selectedPageIds);
-    if (selected.size === 0 || selected.size >= this.notebook.pages.length) return;
+    if (selected.size === 0) return;
     this.finishPointerInput(false);
     const beforePageId = this.currentPage().id;
     const removedBeforeCurrent = this.notebook.pages.slice(0, this.pageIndex).filter((page) => selected.has(page.id)).length;
@@ -36232,12 +36704,22 @@ var InkView = class extends InkWritingView {
       deleted.push({ page, index });
     });
     this.notebook.pages = this.notebook.pages.filter((page) => !selected.has(page.id));
+    const replacement = this.notebook.pages.length === 0 ? createPage("Page 1", "ruled", now) : void 0;
+    if (replacement) this.notebook.pages.push(replacement);
     this.pageIndex = this.notebook.pages.some((page) => page.id === beforePageId) ? this.notebook.pages.findIndex((page) => page.id === beforePageId) : Math.max(0, Math.min(this.pageIndex - removedBeforeCurrent, this.notebook.pages.length - 1));
     this.notebook.pageOrder = this.notebook.pages.map((page) => page.id);
     this.notebook.pageOrderUpdatedAt = now;
     this.notebook.updatedAt = now;
     this.dirtyRevision += 1;
     const afterPageId = this.currentPage().id;
+    if (replacement) this.queueWorkerOperation({
+      type: "page-operation",
+      action: "add",
+      page: clonePage(replacement),
+      pageOrder: [...this.notebook.pageOrder],
+      pageOrderUpdatedAt: now,
+      notebookUpdatedAt: now
+    });
     for (const { page } of deleted) {
       this.queueWorkerOperation({
         type: "page-operation",
@@ -36249,7 +36731,7 @@ var InkView = class extends InkWritingView {
         notebookUpdatedAt: now
       });
     }
-    this.pushCommand(this.pageDeletionCommand(deleted, beforePageId, afterPageId));
+    this.pushCommand(this.pageDeletionCommand(deleted, beforePageId, afterPageId, replacement));
     this.selectedPageIds.clear();
     this.pageManagement = false;
     this.resetPageView();
@@ -36344,7 +36826,7 @@ var InkView = class extends InkWritingView {
    *  tombstoned again in the meantime (complementary deletions, external
    *  merges) revives under a fresh id, because a tombstoned page id must
    *  never be revived. */
-  pageDeletionCommand(deleted, beforePageId, afterPageId) {
+  pageDeletionCommand(deleted, beforePageId, afterPageId, replacement) {
     const current = new Map(deleted.map(({ page }) => [page.id, page]));
     const currentId = (pageId) => {
       var _a, _b;
@@ -36364,6 +36846,11 @@ var InkView = class extends InkWritingView {
           }
           this.notebook.pages.splice(Math.max(0, Math.min(index, this.notebook.pages.length)), 0, restored);
         }
+        if (replacement) {
+          const replacementId = replacement.id;
+          this.notebook.pages = this.notebook.pages.filter((page) => page.id !== replacementId);
+          this.notebook.deletedPages[replacementId] = now;
+        }
         this.pageIndex = Math.max(0, this.notebook.pages.findIndex((candidate) => candidate.id === currentId(beforePageId)));
         if (this.currentPage().id !== previousPageId) this.resetPageView();
         const pageOrder = this.notebook.pages.map((candidate) => candidate.id);
@@ -36381,6 +36868,15 @@ var InkView = class extends InkWritingView {
             notebookUpdatedAt: now
           });
         }
+        if (replacement) this.queueWorkerOperation({
+          type: "page-operation",
+          action: "delete",
+          pageId: replacement.id,
+          deletedAt: now,
+          pageOrder,
+          pageOrderUpdatedAt: now,
+          notebookUpdatedAt: now
+        });
       },
       redo: () => {
         var _a;
@@ -36388,18 +36884,33 @@ var InkView = class extends InkWritingView {
         this.pageNavigationGeneration += 1;
         const now = Date.now();
         const previousPageId = this.currentPage().id;
+        if (replacement) {
+          replacement = clonePageAsNew(replacement, replacement.title, now);
+          this.notebook.pages.push(replacement);
+        }
         for (const { page } of deleted) {
           const id = currentId(page.id);
           this.notebook.pages = this.notebook.pages.filter((candidate) => candidate.id !== id);
           this.notebook.deletedPages[id] = Math.max((_a = this.notebook.deletedPages[id]) != null ? _a : 0, now);
         }
-        this.pageIndex = Math.max(0, this.notebook.pages.findIndex((candidate) => candidate.id === currentId(afterPageId)));
+        this.pageIndex = Math.max(0, this.notebook.pages.findIndex((candidate) => {
+          var _a2;
+          return candidate.id === ((_a2 = replacement == null ? void 0 : replacement.id) != null ? _a2 : currentId(afterPageId));
+        }));
         if (this.currentPage().id !== previousPageId) this.resetPageView();
         const pageOrder = this.notebook.pages.map((candidate) => candidate.id);
         this.notebook.pageOrder = pageOrder;
         this.notebook.pageOrderUpdatedAt = now;
         this.notebook.updatedAt = now;
         this.dirtyRevision += 1;
+        if (replacement) this.queueWorkerOperation({
+          type: "page-operation",
+          action: "add",
+          page: clonePage(replacement),
+          pageOrder,
+          pageOrderUpdatedAt: now,
+          notebookUpdatedAt: now
+        });
         for (const { page } of deleted) {
           this.queueWorkerOperation({
             type: "page-operation",
@@ -36495,9 +37006,9 @@ page: ${this.currentPage().id}
 \`\`\``;
     try {
       await navigator.clipboard.writeText(syntax);
-      new import_obsidian9.Notice("Copied Ink page embed syntax");
+      new import_obsidian10.Notice("Copied Ink page embed syntax");
     } catch (error) {
-      new import_obsidian9.Notice(`Could not copy embed syntax: ${error instanceof Error ? error.message : String(error)}`);
+      new import_obsidian10.Notice(`Could not copy embed syntax: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   /**
@@ -36616,7 +37127,7 @@ page: ${this.currentPage().id}
     if (this.activeSave === saving) this.activeSave = null;
   }
   reportSaveFailure(file, error) {
-    new import_obsidian9.Notice(`Ink Notes could not save ${file.path || "notebook"}: ${error instanceof Error ? error.message : String(error)}`);
+    new import_obsidian10.Notice(`Ink Notes could not save ${file.path || "notebook"}: ${error instanceof Error ? error.message : String(error)}`);
   }
   async performSave(file) {
     this.syncing = true;
@@ -36629,7 +37140,7 @@ page: ${this.currentPage().id}
           this.savedRevision = Math.max(this.savedRevision, result.revision);
           if (result.merged && this.file === file) this.receiveMergedNotebook(result.merged);
         } catch (error) {
-          new import_obsidian9.Notice(`Ink Notes could not save ${file.path || "notebook"}: ${error instanceof Error ? error.message : String(error)}`);
+          new import_obsidian10.Notice(`Ink Notes could not save ${file.path || "notebook"}: ${error instanceof Error ? error.message : String(error)}`);
           break;
         }
       } while (this.saveRequested || this.dirtyRevision > this.savedRevision);
@@ -36637,7 +37148,7 @@ page: ${this.currentPage().id}
       this.syncing = false;
       if (this.externalRefreshPending && this.activePointerId === null) {
         this.externalRefreshPending = false;
-        void this.reloadFromDisk().catch((error) => new import_obsidian9.Notice(`Ink Notes could not reload: ${error instanceof Error ? error.message : String(error)}`));
+        void this.reloadFromDisk().catch((error) => new import_obsidian10.Notice(`Ink Notes could not reload: ${error instanceof Error ? error.message : String(error)}`));
       }
       if (this.dirtyRevision > this.savedRevision && this.saveRequested) this.scheduleSave();
     }
@@ -36763,7 +37274,7 @@ function notebooksEqual(left, right) {
 }
 
 // src/embed.ts
-var import_obsidian10 = require("obsidian");
+var import_obsidian11 = require("obsidian");
 
 // src/embed-spec.ts
 function parseInkEmbed(source) {
@@ -36792,7 +37303,7 @@ function createInkEmbedProcessor(app, open, images) {
     context.addChild(new InkEmbedChild(app, el, spec, open, images));
   };
 }
-var InkEmbedChild = class extends import_obsidian10.MarkdownRenderChild {
+var InkEmbedChild = class extends import_obsidian11.MarkdownRenderChild {
   constructor(app, container, spec, open, images) {
     super(container);
     this.app = app;
@@ -36805,7 +37316,7 @@ var InkEmbedChild = class extends import_obsidian10.MarkdownRenderChild {
   onload() {
     this.unloaded = false;
     this.registerEvent(this.app.vault.on("modify", (file) => {
-      if (file instanceof import_obsidian10.TFile && file.path === this.spec.path) this.requestRender();
+      if (file instanceof import_obsidian11.TFile && file.path === this.spec.path) this.requestRender();
     }));
     this.requestRender();
   }
@@ -36822,7 +37333,7 @@ var InkEmbedChild = class extends import_obsidian10.MarkdownRenderChild {
     const el = this.containerEl;
     el.addClass("ink-embed");
     const file = this.app.vault.getAbstractFileByPath(this.spec.path);
-    if (!(file instanceof import_obsidian10.TFile)) {
+    if (!(file instanceof import_obsidian11.TFile)) {
       this.renderError(revision, new Error(`Ink notebook not found: ${this.spec.path}`));
       return;
     }
@@ -36869,10 +37380,10 @@ var InkEmbedChild = class extends import_obsidian10.MarkdownRenderChild {
       }
     }
     const button3 = next.createEl("button", { cls: "ink-embed-open", attr: { type: "button", "aria-label": "Open Ink notebook" } });
-    (0, import_obsidian10.setIcon)(button3, "external-link");
+    (0, import_obsidian11.setIcon)(button3, "external-link");
     button3.createSpan({ text: "Open notebook" });
     button3.addEventListener("click", () => {
-      void this.open(file, page.id).catch((error) => new import_obsidian10.Notice(`Ink Notes could not open ${file.path}: ${error instanceof Error ? error.message : String(error)}`));
+      void this.open(file, page.id).catch((error) => new import_obsidian11.Notice(`Ink Notes could not open ${file.path}: ${error instanceof Error ? error.message : String(error)}`));
     });
     if (!this.isCurrent(revision)) return;
     el.replaceChildren(...Array.from(next.childNodes));
@@ -37243,7 +37754,7 @@ function finitePositive2(value, fallback) {
 }
 
 // src/pdf-store.ts
-var import_obsidian11 = require("obsidian");
+var import_obsidian12 = require("obsidian");
 var PdfSidecarStore = class {
   constructor(app) {
     this.vault = app.vault;
@@ -37251,7 +37762,7 @@ var PdfSidecarStore = class {
   /** `slotPath` overrides the derived slot for case-twin disambiguation. */
   sidecarFileFor(pdfPath, slotPath = sidecarPathFor(pdfPath)) {
     const file = this.vault.getAbstractFileByPath(slotPath);
-    return file instanceof import_obsidian11.TFile && file.name.endsWith(`.${PDF_SIDECAR_EXTENSION}`) ? file : null;
+    return file instanceof import_obsidian12.TFile && file.name.endsWith(`.${PDF_SIDECAR_EXTENSION}`) ? file : null;
   }
   /**
    * Create the empty sidecar for a PDF if it does not exist yet. Opening a
@@ -37421,7 +37932,7 @@ function around1(obj, method, createWrapper) {
 }
 
 // src/pdf-takeover.ts
-var import_obsidian12 = require("obsidian");
+var import_obsidian13 = require("obsidian");
 var PDF_VIEW_ENHANCER_PLUGIN_IDS = [
   "annotations-everywhere",
   "book-note",
@@ -37505,7 +38016,7 @@ var PdfTabTakeover = class {
   get installed() {
     return this.uninstaller !== null;
   }
-  install(target = import_obsidian12.WorkspaceLeaf.prototype) {
+  install(target = import_obsidian13.WorkspaceLeaf.prototype) {
     if (this.uninstaller) return;
     const takeover = this;
     this.inert = false;
@@ -37574,354 +38085,6 @@ var PdfTabTakeover = class {
   }
   releaseLeaf(leaf) {
     this.suppressedLeaves.delete(leaf);
-  }
-};
-
-// src/pdf-search.ts
-var import_obsidian13 = require("obsidian");
-var SEARCH_LIMIT = 150;
-var SEARCH_DELAY_MS = 200;
-async function scanPdfText(source, path, query, signal, emit) {
-  let hasText = false, failed = false;
-  for (let sourceIndex = 0; !signal.aborted && sourceIndex < source.pageCount; sourceIndex++) {
-    let page;
-    try {
-      page = await source.readPage(sourceIndex);
-    } catch (e) {
-      failed = true;
-      continue;
-    }
-    if (signal.aborted) break;
-    if (!(page == null ? void 0 : page.text.trim())) continue;
-    hasText = true;
-    for (const range of page.find(query)) {
-      if (!emit({ path, sourceIndex, range, excerpt: page.excerpt(range) })) return { failed, hasText };
-    }
-  }
-  return { failed, hasText };
-}
-async function prioritizeVaultPdfs(files, query, host, signal) {
-  const api = host == null ? void 0 : host.omnisearch;
-  if (typeof (api == null ? void 0 : api.search) !== "function" || signal.aborted) return files;
-  let timeout;
-  let stop;
-  try {
-    const deadline = new Promise((resolve) => {
-      stop = () => resolve(null);
-      timeout = setTimeout(stop, 700);
-      signal.addEventListener("abort", stop, { once: true });
-    });
-    const results = await Promise.race([api.search(query), deadline]);
-    if (!Array.isArray(results)) return files;
-    const remaining = new Map(files.map((file) => [file.path, file]));
-    const prioritized = [];
-    for (const result of results) {
-      if (typeof (result == null ? void 0 : result.path) !== "string") continue;
-      const file = remaining.get(result.path);
-      if (!file) continue;
-      prioritized.push(file);
-      remaining.delete(file.path);
-    }
-    return prioritized.concat(Array.from(remaining.values()));
-  } catch (e) {
-    return files;
-  } finally {
-    clearTimeout(timeout);
-    if (stop) signal.removeEventListener("abort", stop);
-  }
-}
-var PdfSearchPanel = class {
-  constructor(parent, context) {
-    this.context = context;
-    this.panel = parent.createDiv({ cls: "ink-pdf-search", attr: { role: "search", "aria-label": "PDF text search", hidden: "" } });
-    const fields = this.panel.createDiv({ cls: "ink-pdf-search-fields" });
-    this.input = fields.createEl("input", { attr: { type: "search", placeholder: "Find in PDF", "aria-label": "Find in PDF" } });
-    const label = fields.createEl("label");
-    this.scope = label.createEl("input", { attr: { type: "checkbox" } });
-    label.createSpan({ text: "Include vault PDFs" });
-    fields.createEl("button", { text: "Close", attr: { type: "button", "aria-label": "Close PDF search" } }).addEventListener("click", () => this.close(true));
-    this.status = this.panel.createDiv({ cls: "ink-pdf-search-status", attr: { role: "status" } });
-    this.results = this.panel.createDiv({ cls: "ink-pdf-search-results" });
-    this.input.addEventListener("input", (event) => {
-      if (!event.isComposing) this.schedule();
-    });
-    this.input.addEventListener("compositionend", () => this.schedule());
-    this.scope.addEventListener("change", () => this.schedule(0));
-    this.panel.addEventListener("keydown", (event) => this.onKeyDown(event));
-    for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
-      this.panel.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
-    }
-  }
-  open(query, fromOtherFile = false) {
-    const wasHidden = this.panel.hidden;
-    this.panel.hidden = false;
-    this.context.onVisibility(true);
-    if (query !== void 0) this.input.value = query.replace(/\s+/g, " ");
-    if (fromOtherFile) this.scope.checked = false;
-    this.input.focus();
-    this.input.select();
-    if (wasHidden || query !== void 0) this.schedule(0, !fromOtherFile);
-  }
-  close(focus = false) {
-    const wasOpen = !this.panel.hidden;
-    this.cancel();
-    this.panel.hidden = true;
-    this.results.replaceChildren();
-    this.status.textContent = "";
-    this.context.onVisibility(false);
-    this.context.clearHighlight();
-    if (focus && wasOpen) this.context.restoreFocus();
-  }
-  refresh() {
-    if (!this.panel.hidden) this.schedule(0);
-  }
-  cancel() {
-    var _a;
-    clearTimeout(this.timer);
-    (_a = this.request) == null ? void 0 : _a.abort();
-    this.request = void 0;
-  }
-  schedule(delay = SEARCH_DELAY_MS, clearHighlight = true) {
-    this.cancel();
-    this.results.replaceChildren();
-    this.status.textContent = "";
-    if (clearHighlight) this.context.clearHighlight();
-    const query = this.input.value.trim();
-    if (!query) return;
-    const request = this.request = new AbortController();
-    this.timer = setTimeout(() => {
-      void this.search(query, request.signal).catch(() => {
-        if (!request.signal.aborted) this.status.textContent = "Could not search PDFs";
-      });
-    }, delay);
-  }
-  async search(query, signal) {
-    const current = this.context.current();
-    if (!current) {
-      this.status.textContent = "Waiting for PDF to load";
-      return;
-    }
-    let count = 0, failedFiles = 0;
-    const group = (label) => {
-      let list;
-      return (result) => {
-        if (signal.aborted || count >= SEARCH_LIMIT) return false;
-        if (!list) {
-          const section = this.results.createEl("section");
-          section.createEl("h3", { text: label });
-          list = section.createEl("ul");
-        }
-        count++;
-        const title = result.path === current.path ? `Page ${result.sourceIndex + 1}` : `${result.path} \xB7 Page ${result.sourceIndex + 1}`;
-        const button3 = list.createEl("li").createEl("button", { attr: { type: "button" } });
-        button3.createEl("strong", { text: title });
-        const excerpt = button3.createSpan();
-        excerpt.append(result.excerpt.before);
-        excerpt.createEl("mark", { text: result.excerpt.match });
-        excerpt.append(result.excerpt.after);
-        button3.addEventListener("click", () => {
-          void this.context.reveal(result, query).catch(() => new import_obsidian13.Notice("Could not open this PDF search result"));
-        });
-        return count < SEARCH_LIMIT;
-      };
-    };
-    this.status.textContent = "Searching current PDF\u2026";
-    const report = await scanPdfText(current.source, current.path, query, signal, group("Current PDF"));
-    failedFiles += Number(report.failed);
-    if (signal.aborted) return;
-    if (this.scope.checked && count < SEARCH_LIMIT) {
-      this.status.textContent = "Searching vault PDFs\u2026";
-      const files = this.context.vault.getFiles().filter((file) => file.extension.toLowerCase() === "pdf" && file.path !== current.path);
-      const ordered = await prioritizeVaultPdfs(files, query, this.panel.ownerDocument.defaultView, signal);
-      const emit = group("Other PDFs");
-      for (const file of ordered) {
-        if (signal.aborted || count >= SEARCH_LIMIT) break;
-        let source;
-        try {
-          source = await this.context.openSource(file, signal);
-          const result = await scanPdfText(source, file.path, query, signal, emit);
-          failedFiles += Number(result.failed);
-        } catch (e) {
-          failedFiles++;
-        } finally {
-          if (source == null ? void 0 : source.close) await source.close().catch(() => void 0);
-        }
-      }
-    }
-    if (signal.aborted) return;
-    const summary = count === 0 ? !this.scope.checked && !report.hasText && !report.failed ? "This PDF has no searchable text" : "No matches" : `${count}${count === SEARCH_LIMIT ? "+" : ""} ${count === 1 ? "match" : "matches"}`;
-    this.status.textContent = failedFiles ? `${summary}. Some PDF pages could not be read.` : summary;
-  }
-  onKeyDown(event) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      this.close(true);
-      return;
-    }
-    if (event.isComposing) return;
-    const buttons = Array.from(this.results.querySelectorAll("button"));
-    const index = buttons.indexOf(event.target);
-    if (event.target === this.input && event.key === "Enter" && buttons[0]) {
-      event.preventDefault();
-      buttons[0].click();
-    } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && (event.target === this.input || index >= 0)) {
-      const next = index + (event.key === "ArrowDown" ? 1 : -1);
-      if (buttons[next]) {
-        event.preventDefault();
-        buttons[next].focus();
-      } else if (index === 0 && next < 0) {
-        event.preventDefault();
-        this.input.focus();
-      }
-    }
-  }
-};
-
-// src/pdf-text.ts
-function normalizeText(value) {
-  return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ");
-}
-var PdfTextPage = class {
-  constructor(content, viewport) {
-    this.viewport = viewport;
-    this.runs = [];
-    const parts = [];
-    let offset = 0;
-    for (const item of content.items) {
-      if (!("str" in item)) continue;
-      if (item.str) {
-        const run = this.textRun(item, content.styles[item.fontName], offset);
-        if (run) this.runs.push(run);
-        parts.push(item.str);
-        offset += item.str.length;
-      }
-      if (item.hasEOL) {
-        parts.push("\n");
-        offset++;
-      }
-    }
-    this.text = parts.join("");
-  }
-  *find(query) {
-    var _a;
-    const needle = normalizeText(query).trim();
-    if (!needle) return;
-    const { text, starts, ends } = (_a = this.index) != null ? _a : this.index = this.buildIndex();
-    let from = 0;
-    for (let index = text.indexOf(needle, from); index !== -1; index = text.indexOf(needle, from)) {
-      const span = { start: starts[index], end: ends[index + needle.length - 1] };
-      yield span;
-      from = index + needle.length;
-      while (from < starts.length && starts[from] < span.end) from++;
-    }
-  }
-  excerpt({ start, end }) {
-    const before = this.text.slice(Math.max(0, start - 36), start).replace(/\s+/g, " ");
-    const after = this.text.slice(end, end + 52).replace(/\s+/g, " ");
-    return {
-      before: start > 36 ? `\u2026${before}` : before.trimStart(),
-      match: this.text.slice(start, end).replace(/\s+/g, " "),
-      after: end + 52 < this.text.length ? `${after}\u2026` : after.trimEnd()
-    };
-  }
-  wordAt(index) {
-    var _a, _b, _c, _d, _e;
-    const Segmenter = Intl.Segmenter;
-    if (!this.words && Segmenter) this.words = new Segmenter(void 0, { granularity: "word" }).segment(this.text);
-    const segment = (_a = this.words) == null ? void 0 : _a.containing(index);
-    if (segment) return { start: segment.index, end: segment.index + segment.segment.length };
-    const left = (_c = (_b = this.text.slice(0, index).match(/[^\s]+$/)) == null ? void 0 : _b[0].length) != null ? _c : 0;
-    const right = (_e = (_d = this.text.slice(index).match(/^[^\s]+/)) == null ? void 0 : _d[0].length) != null ? _e : 1;
-    return { start: index - left, end: index + right };
-  }
-  polygons(range, measure) {
-    const polygons = [];
-    for (const run of this.runs) {
-      if (run.end <= range.start || run.start >= range.end) continue;
-      const first = this.fraction(run, Math.max(run.start, range.start), measure);
-      const last = this.fraction(run, Math.min(run.end, range.end), measure);
-      const start = (run.rtl ? 1 - last : first) * run.advance;
-      const end = (run.rtl ? 1 - first : last) * run.advance;
-      const point = (along, up) => ({
-        x: run.origin.x + run.along.x * along + run.along.y * up,
-        y: run.origin.y + run.along.y * along - run.along.x * up
-      });
-      polygons.push([
-        point(start, run.ascent),
-        point(end, run.ascent),
-        point(end, run.ascent - run.height),
-        point(start, run.ascent - run.height)
-      ]);
-    }
-    return polygons;
-  }
-  hit(point, measure, maxDistance = Infinity) {
-    let nearest;
-    for (const run2 of this.runs) {
-      const dx = point.x - run2.origin.x, dy = point.y - run2.origin.y;
-      const along2 = dx * run2.along.x + dy * run2.along.y;
-      const up = dx * run2.along.y - dy * run2.along.x;
-      const distance3 = Math.hypot(
-        Math.max(0, -along2, along2 - run2.advance),
-        Math.max(0, up - run2.ascent, run2.ascent - run2.height - up)
-      );
-      if (distance3 <= maxDistance && (!nearest || distance3 < nearest.distance)) nearest = { run: run2, along: along2, distance: distance3 };
-    }
-    if (!nearest) return void 0;
-    const { run, along } = nearest;
-    const fraction = run.rtl ? 1 - along / run.advance : along / run.advance;
-    let index = run.start;
-    for (const letter of this.text.slice(run.start, run.end)) {
-      if (this.fraction(run, index + letter.length, measure) > fraction || index + letter.length === run.end) return index;
-      index += letter.length;
-    }
-    return run.start;
-  }
-  fraction(run, index, measure) {
-    if (index <= run.start) return 0;
-    if (index >= run.end) return 1;
-    const total = measure(this.text.slice(run.start, run.end), run.font);
-    return total > 0 ? Math.min(1, measure(this.text.slice(run.start, index), run.font) / total) : (index - run.start) / (run.end - run.start);
-  }
-  textRun(item, style, start) {
-    var _a, _b;
-    const view = this.viewport.transform;
-    if (!view) return void 0;
-    const [a, b, c, d, x, y] = item.transform;
-    const [va, vb, vc, vd, vx, vy] = view;
-    const origin = { x: va * x + vc * y + vx, y: vb * x + vd * y + vy };
-    const rotation = Math.atan2(vb * a + vd * b, va * a + vc * b) + ((style == null ? void 0 : style.vertical) ? Math.PI / 2 : 0);
-    const along = { x: Math.cos(rotation), y: Math.sin(rotation) };
-    const height = Math.hypot(va * c + vc * d, vb * c + vd * d);
-    const advance = ((style == null ? void 0 : style.vertical) ? item.height : item.width) * Math.hypot(va, vb);
-    if (!Number.isFinite(height * advance + origin.x + origin.y) || height <= 0 || advance <= 0) return void 0;
-    const ascent = height * ((_a = style == null ? void 0 : style.ascent) != null ? _a : (style == null ? void 0 : style.descent) !== void 0 ? 1 + style.descent : 0.8);
-    return {
-      start,
-      end: start + item.str.length,
-      origin,
-      along,
-      advance,
-      height,
-      ascent,
-      font: (_b = style == null ? void 0 : style.fontFamily) != null ? _b : "sans-serif",
-      rtl: item.dir === "rtl"
-    };
-  }
-  buildIndex() {
-    let text = "", offset = 0;
-    const starts = [], ends = [];
-    for (const unit of this.text.matchAll(/\s+|[^\s]\p{M}*/gu)) {
-      const value = normalizeText(unit[0]);
-      text += value;
-      for (let index = 0; index < value.length; index++) {
-        starts.push(offset);
-        ends.push(offset + unit[0].length);
-      }
-      offset += unit[0].length;
-    }
-    return { text, starts, ends };
   }
 };
 
@@ -38257,24 +38420,19 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
     root.empty();
     root.addClass("ink-pdf-view", "ink-pdf-editing", "ink-rail-hidden");
     this.root = root;
-    this.renderToolbar(root);
-    this.searchPanel = new PdfSearchPanel(root, {
+    const toolbar = this.renderToolbar(root);
+    this.searchPanel = new PdfSearchPanel(root, toolbar, this.toolbarButtons.get("search"), {
       vault: this.app.vault,
       current: () => this.file && this.pdfDoc && this.pdfNavigationReady ? { path: this.file.path, source: this.pdfSearchSource(this.pdfDoc) } : null,
-      openSource: (file, signal) => this.openPdfSearchSource(file, signal),
+      openSource: (file, signal) => {
+        var _a;
+        return _PdfInkView.openWorkspacePdfSource(this.app, file, signal, (_a = this.pdfjs) != null ? _a : void 0);
+      },
       reveal: (result, query) => this.revealPdfSearchResult(result, query),
       clearHighlight: () => {
         this.searchNavigation++;
         this.searchHighlight = void 0;
         this.syncPdfTextLayer();
-      },
-      onVisibility: (visible) => {
-        var _a;
-        return (_a = this.toolbarButtons.get("search")) == null ? void 0 : _a.setAttribute("aria-expanded", String(visible));
-      },
-      restoreFocus: () => {
-        var _a;
-        return (_a = this.toolbarButtons.get("search")) == null ? void 0 : _a.focus({ preventScroll: true });
       }
     });
     root.toggleClass("ink-pdf-editing", !this.readingMode);
@@ -38879,8 +39037,9 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
   }
   // -------------------------------------------------------------- toolbar
   renderToolbar(root) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c;
     const toolbar = root.createDiv({ cls: "ink-pdf-toolbar" });
+    toolbar.toggleClass("ink-ios-toolbar", import_obsidian15.Platform.isIosApp);
     const start = toolbar.createDiv({ cls: "ink-toolbar-start" });
     const pagesGroup = this.addToolbarSection(start, "Pages");
     const toggle = this.addIconButton(pagesGroup, "panel-left", "Pages", () => {
@@ -38899,9 +39058,11 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
     this.toolbarButtons.set("indicator", indicator);
     const docGroup = this.addToolbarSection(toolbar, "Document");
     this.buildReadingModeButton(docGroup);
-    this.addTrackedIconButton(docGroup, "search", "search", "Find in PDF", () => this.openPdfSearch());
-    (_b = this.toolbarButtons.get("search")) == null ? void 0 : _b.setAttribute("aria-expanded", "false");
-    (_c = this.toolbarButtons.get("search")) == null ? void 0 : _c.setAttribute("aria-keyshortcuts", "Control+F Meta+F");
+    this.addTrackedIconButton(docGroup, "search", "search", "Find in PDF", () => {
+      var _a2, _b2;
+      (_a2 = this.textLayer) == null ? void 0 : _a2.clearSelection();
+      (_b2 = this.searchPanel) == null ? void 0 : _b2.toggle();
+    });
     this.addTrackedIconButton(docGroup, "add-page", "plus", "Add page", (event) => {
       if (this.sidecar) this.openPageInsertMenu(
         event,
@@ -38912,11 +39073,12 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
     });
     this.addTrackedIconButton(docGroup, "export", "download", "Export PDF with handwriting", () => void this.exportHandwrittenCopy());
     this.addTrackedIconButton(docGroup, "pages", "more-horizontal", "Page options", (event) => this.openPageMenu(event));
-    (_d = this.toolbarButtons.get("add-page")) == null ? void 0 : _d.classList.add("ink-edit-only");
-    (_e = this.toolbarButtons.get("pages")) == null ? void 0 : _e.classList.add("ink-edit-only");
+    (_b = this.toolbarButtons.get("add-page")) == null ? void 0 : _b.classList.add("ink-edit-only");
+    (_c = this.toolbarButtons.get("pages")) == null ? void 0 : _c.classList.add("ink-edit-only");
     this.updateToolButtons();
     this.updateHistoryButtons();
     this.updatePageIndicator();
+    return toolbar;
   }
   addTrackedIconButton(parent, key, icon, label, onClick, disabled = false) {
     const button3 = this.addIconButton(parent, icon, label, onClick, disabled);
@@ -38948,7 +39110,7 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
    */
   buildPageRail(body) {
     const rail = body.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "PDF pages" } });
-    isolateRailTouchGestures(rail);
+    containHorizontalTouches(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     this.pageRail = rail;
@@ -39182,7 +39344,6 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
     }, "change the page flag");
   }
   renderPageRailActions() {
-    var _a, _b;
     const actions = this.railActions;
     if (!actions) return;
     actions.empty();
@@ -39197,7 +39358,7 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
         "trash-2",
         "Delete selected pages",
         () => this.deleteSelectedPages(),
-        this.selectedPageIds.size === 0 || this.selectedPageIds.size >= ((_b = (_a = this.sidecar) == null ? void 0 : _a.notePages.length) != null ? _b : 0) || this.editingLocked()
+        this.selectedPageIds.size === 0 || this.editingLocked()
       );
       add("x", "Done managing pages", () => this.setPageManagement(false));
     } else {
@@ -39218,16 +39379,18 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
   }
   deleteSelectedPages() {
     var _a;
-    if (!this.pageManagement || this.editingLocked() || !this.sidecar) return;
+    const sidecar = this.sidecar;
+    if (!this.pageManagement || this.editingLocked() || !sidecar) return;
     const selected = new Set(this.selectedPageIds);
-    if (selected.size === 0 || selected.size >= this.sidecar.notePages.length) return;
-    const currentId = (_a = this.sidecar.notePages[this.noteIndex]) == null ? void 0 : _a.id;
-    const deletedBeforeCurrent = this.sidecar.notePages.slice(0, this.noteIndex).filter((page) => selected.has(page.id)).length;
+    const ids = sidecar.notePages.filter((page) => selected.has(page.id)).map((page) => page.id);
+    if (ids.length === 0) return;
+    const currentId = (_a = sidecar.notePages[this.noteIndex]) == null ? void 0 : _a.id;
+    const deletedBeforeCurrent = sidecar.notePages.slice(0, this.noteIndex).filter((page) => selected.has(page.id)).length;
     this.withPageUndo(() => {
-      const ids = this.sidecar.notePages.filter((page) => selected.has(page.id)).map((page) => page.id);
-      if (ids.length !== selected.size || ids.some((id) => !deleteNotePage(this.sidecar, id))) return false;
-      const retainedIndex = currentId ? this.sidecar.notePages.findIndex((page) => page.id === currentId) : -1;
-      this.noteIndex = retainedIndex >= 0 ? retainedIndex : Math.max(0, Math.min(this.noteIndex - deletedBeforeCurrent, this.sidecar.notePages.length - 1));
+      if (ids.length === sidecar.notePages.length) insertBlankNotePageAt(sidecar, sidecar.notePages.length);
+      for (const id of ids) deleteNotePage(sidecar, id);
+      const retainedIndex = currentId ? sidecar.notePages.findIndex((page) => page.id === currentId) : -1;
+      this.noteIndex = retainedIndex >= 0 ? retainedIndex : Math.max(0, Math.min(this.noteIndex - deletedBeforeCurrent, sidecar.notePages.length - 1));
       return true;
     }, "delete selected pages");
     this.selectedPageIds.clear();
@@ -39662,19 +39825,14 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
   }
   /** The document proxy already loaded for the canvas also owns text extraction. */
   pdfSearchSource(doc) {
-    return { pageCount: doc.numPages, readPage: (sourceIndex) => this.readPdfText(doc, sourceIndex) };
+    const visible = this.sidecar ? new Set(this.sidecar.notePages.map((page) => page.sourceIndex)) : null;
+    return { pageCount: doc.numPages, readPage: (sourceIndex) => !visible || visible.has(sourceIndex) ? this.readPdfText(doc, sourceIndex) : Promise.resolve(null) };
   }
   readPdfText(doc, sourceIndex) {
-    const extract = async () => {
-      var _a;
-      const page = await doc.getPage(sourceIndex + 1);
-      const content = await ((_a = page.getTextContent) == null ? void 0 : _a.call(page));
-      return content ? new PdfTextPage(content, page.getViewport({ scale: 1 })) : null;
-    };
-    if (doc !== this.pdfDoc) return extract();
+    if (doc !== this.pdfDoc) return readPdfPageText(doc, sourceIndex);
     const existing = this.textPages.get(sourceIndex);
     if (existing) this.textPages.delete(sourceIndex);
-    const text = existing != null ? existing : extract().catch((error) => {
+    const text = existing != null ? existing : readPdfPageText(doc, sourceIndex).catch((error) => {
       if (this.textPages.get(sourceIndex) === text) this.textPages.delete(sourceIndex);
       throw error;
     });
@@ -39685,49 +39843,28 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
     }
     return text;
   }
-  async openPdfSearchSource(file, signal) {
-    var _a;
-    const open = this.app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK).map((leaf) => leaf.view).find((view) => view instanceof _PdfInkView && view.file === file && !!view.pdfDoc);
+  static async openWorkspacePdfSource(app, file, signal, library) {
+    const open = app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK).map((leaf) => leaf.view).find((view) => view instanceof _PdfInkView && view.file === file && !!view.pdfDoc);
     if (open == null ? void 0 : open.pdfDoc) return open.pdfSearchSource(open.pdfDoc);
-    const bytes = await this.app.vault.readBinary(file);
-    const library = (_a = this.pdfjs) != null ? _a : await (0, import_obsidian15.loadPdfJs)();
-    if (signal.aborted) throw new Error("PDF search cancelled");
-    const task = library.getDocument({ data: bytes });
-    let closing;
-    const close = () => {
-      var _a2, _b;
-      return closing != null ? closing : closing = (_b = (_a2 = task.destroy) == null ? void 0 : _a2.call(task)) != null ? _b : task.promise.then((doc) => doc.destroy());
-    };
-    const stop = () => {
-      void close().catch(() => void 0);
-    };
-    signal.addEventListener("abort", stop, { once: true });
-    try {
-      const doc = await task.promise;
-      return { ...this.pdfSearchSource(doc), close: () => {
-        signal.removeEventListener("abort", stop);
-        return close();
-      } };
-    } catch (error) {
-      signal.removeEventListener("abort", stop);
-      stop();
-      throw error;
-    }
+    return openPdfSearchDocument(app.vault, file, signal, library);
   }
   async revealPdfSearchResult(result, query) {
-    var _a, _b;
+    var _a;
     if (result.path === ((_a = this.file) == null ? void 0 : _a.path)) {
       await this.showPdfSearchResult(result, query);
       return;
     }
-    const file = this.app.vault.getAbstractFileByPath(result.path);
+    await _PdfInkView.revealWorkspacePdfMatch(this.app, result, query, this.openSearchFile);
+  }
+  static async revealWorkspacePdfMatch(app, result, query, openFile) {
+    const file = app.vault.getAbstractFileByPath(result.path);
     if (!(file instanceof import_obsidian15.TFile) || file.extension.toLowerCase() !== "pdf") throw new Error("PDF no longer exists");
-    const view = await ((_b = this.openSearchFile) == null ? void 0 : _b.call(this, file));
+    const view = await (openFile == null ? void 0 : openFile(file));
     if (!view) throw new Error("Could not open PDF handwriting");
     await view.showPdfSearchResult(result, query, true);
   }
-  async showPdfSearchResult(result, query, openPanel = false) {
-    var _a, _b, _c, _d, _e;
+  async showPdfSearchResult(result, query, fromOtherFile = false) {
+    var _a, _b, _c, _d, _e, _f;
     const doc = this.pdfDoc;
     if (!doc || ((_a = this.file) == null ? void 0 : _a.path) !== result.path) throw new Error("PDF is unavailable");
     const request = ++this.searchNavigation;
@@ -39751,12 +39888,15 @@ var PdfInkView = class _PdfInkView extends InkWritingView {
       if (request !== this.searchNavigation || doc !== this.pdfDoc) return;
       this.sourcePages[index] = sourcePageGeometry(page);
     }
-    if (openPanel) (_c = this.searchPanel) == null ? void 0 : _c.open(query, true);
+    if (fromOtherFile) {
+      (_c = this.searchPanel) == null ? void 0 : _c.close(false, true);
+      (_d = this.searchPanel) == null ? void 0 : _d.setQuery(query);
+    }
     this.searchHighlight = result;
-    (_d = this.textLayer) == null ? void 0 : _d.clearSelection();
+    (_e = this.textLayer) == null ? void 0 : _e.clearSelection();
     if (index !== this.noteIndex) await this.explicitNavigateToPageIndex(index);
     this.syncPdfTextLayer();
-    await ((_e = this.textLayer) == null ? void 0 : _e.revealMatch());
+    await ((_f = this.textLayer) == null ? void 0 : _f.revealMatch());
   }
   syncPdfTextLayer() {
     var _a;
@@ -40992,11 +41132,15 @@ var InkNotesPlugin = class extends import_obsidian17.Plugin {
     });
     this.addCommand({
       id: "find-pdf-text",
-      name: "Find text in current PDF",
+      name: "Find PDF text",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(PdfInkView);
-        if (!view) return false;
-        if (!checking) view.openPdfSearch();
+        var _a;
+        const view = (_a = this.app.workspace.getActiveViewOfType(PdfInkView)) != null ? _a : this.app.workspace.getActiveViewOfType(InkView);
+        const file = view ? null : this.app.workspace.getActiveFile();
+        if (!view && (file == null ? void 0 : file.extension.toLowerCase()) !== "pdf") return false;
+        if (checking) return true;
+        if (view) view.openPdfSearch();
+        else if (file) this.runAsync(this.openPdfHandwriting(file, true).then((pdf) => pdf == null ? void 0 : pdf.openPdfSearch()), "open PDF search");
         return true;
       }
     });
@@ -41045,6 +41189,16 @@ var InkNotesPlugin = class extends import_obsidian17.Plugin {
   createView(leaf) {
     const view = new InkView(leaf, this.store, this.workers, this.toolStateBinding);
     if (this.imageLibrary) view.useImageLibrary(this.imageLibrary);
+    if (this.app.vault) view.configureVaultPdfSearch({
+      vault: this.app.vault,
+      openSource: (file, signal) => PdfInkView.openWorkspacePdfSource(this.app, file, signal),
+      reveal: (result, query) => PdfInkView.revealWorkspacePdfMatch(
+        this.app,
+        result,
+        query,
+        (file) => this.openPdfHandwriting(file, true)
+      )
+    });
     return view;
   }
   /**

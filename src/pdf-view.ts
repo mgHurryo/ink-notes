@@ -1,7 +1,7 @@
 import { App, Notice, Platform, Scope, SuggestModal, TFile, WorkspaceLeaf, loadPdfJs, setIcon } from "obsidian";
 import { InkNotebook, InkPage, InkTool, PageFlag, createNotebook } from "./model";
 import { canvasResolution, drawInkStroke, scaledStroke } from "./rendering";
-import { registerDocumentPointerEndEvents } from "./ink-input";
+import { containHorizontalTouches, registerDocumentPointerEndEvents } from "./ink-input";
 import { InkWritingView, QUEUED_PAGE_SWIPE_DURATION_MS } from "./ink-writing";
 import { tierDensity, type RenderTier } from "./render-quality";
 import { reconcileNotebook } from "./notebook-reconciliation";
@@ -27,11 +27,11 @@ import { PdfSidecarStore, serializeSidecar } from "./pdf-store";
 import { parseStoredJson } from "./storage-codec";
 import { PdfExportError, exportHandwrittenPdf, exportPathFor, sidecarHasInk } from "./pdf-export";
 import { PdfTabTakeover, hasNativeNavigation } from "./pdf-takeover";
-import { PdfSearchPanel, type PdfSearchResult, type PdfSearchSource } from "./pdf-search";
-import { PdfTextPage, type PdfJsTextContent, type PdfJsViewport } from "./pdf-text";
+import { PdfSearchPanel, openPdfSearchDocument, readPdfPageText, type PdfSearchResult, type PdfSearchSource } from "./pdf-search";
+import type { PdfTextPage, PdfJsTextContent, PdfJsViewport } from "./pdf-text";
 import { PdfTextLayer } from "./pdf-text-layer";
 import { paintPageImages } from "./image-library";
-import { applyStoredRailWidth, isolateRailTouchGestures, mountRailResizer } from "./rail-resizer";
+import { applyStoredRailWidth, mountRailResizer } from "./rail-resizer";
 import {
   RailTagFilters,
   openTagPopover,
@@ -261,20 +261,18 @@ export class PdfInkView extends InkWritingView {
     // toolbar's Pages toggle reveals it.
     root.addClass("ink-pdf-view", "ink-pdf-editing", "ink-rail-hidden");
     this.root = root;
-    this.renderToolbar(root);
-    this.searchPanel = new PdfSearchPanel(root, {
+    const toolbar = this.renderToolbar(root);
+    this.searchPanel = new PdfSearchPanel(root, toolbar, this.toolbarButtons.get("search")!, {
       vault: this.app.vault,
       current: () => this.file && this.pdfDoc && this.pdfNavigationReady
         ? { path: this.file.path, source: this.pdfSearchSource(this.pdfDoc) } : null,
-      openSource: (file, signal) => this.openPdfSearchSource(file, signal),
+      openSource: (file, signal) => PdfInkView.openWorkspacePdfSource(this.app, file, signal, this.pdfjs ?? undefined),
       reveal: (result, query) => this.revealPdfSearchResult(result, query),
       clearHighlight: () => {
         this.searchNavigation++;
         this.searchHighlight = undefined;
         this.syncPdfTextLayer();
       },
-      onVisibility: (visible) => this.toolbarButtons.get("search")?.setAttribute("aria-expanded", String(visible)),
-      restoreFocus: () => this.toolbarButtons.get("search")?.focus({ preventScroll: true }),
     });
     root.toggleClass("ink-pdf-editing", !this.readingMode);
     this.statusEl = root.createDiv({ cls: "ink-pdf-status" });
@@ -925,8 +923,9 @@ export class PdfInkView extends InkWritingView {
 
   // -------------------------------------------------------------- toolbar
 
-  private renderToolbar(root: HTMLElement): void {
+  private renderToolbar(root: HTMLElement): HTMLElement {
     const toolbar = root.createDiv({ cls: "ink-pdf-toolbar" });
+    toolbar.toggleClass("ink-ios-toolbar", Platform.isIosApp);
 
     const start = toolbar.createDiv({ cls: "ink-toolbar-start" });
     const pagesGroup = this.addToolbarSection(start, "Pages");
@@ -952,9 +951,10 @@ export class PdfInkView extends InkWritingView {
 
     const docGroup = this.addToolbarSection(toolbar, "Document");
     this.buildReadingModeButton(docGroup);
-    this.addTrackedIconButton(docGroup, "search", "search", "Find in PDF", () => this.openPdfSearch());
-    this.toolbarButtons.get("search")?.setAttribute("aria-expanded", "false");
-    this.toolbarButtons.get("search")?.setAttribute("aria-keyshortcuts", "Control+F Meta+F");
+    this.addTrackedIconButton(docGroup, "search", "search", "Find in PDF", () => {
+      this.textLayer?.clearSelection();
+      this.searchPanel?.toggle();
+    });
     this.addTrackedIconButton(docGroup, "add-page", "plus", "Add page", (event) => {
       if (this.sidecar) this.openPageInsertMenu(event, this.noteIndex, this.sidecar.notePages.length,
         (index) => this.addBlankPage(index));
@@ -970,6 +970,7 @@ export class PdfInkView extends InkWritingView {
     this.updateToolButtons();
     this.updateHistoryButtons();
     this.updatePageIndicator();
+    return toolbar;
   }
 
   private addTrackedIconButton(parent: HTMLElement, key: string, icon: string, label: string, onClick: (event: MouseEvent) => void, disabled = false): void {
@@ -1007,7 +1008,7 @@ export class PdfInkView extends InkWritingView {
    */
   private buildPageRail(body: HTMLElement): void {
     const rail = body.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "PDF pages" } });
-    isolateRailTouchGestures(rail);
+    containHorizontalTouches(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     this.pageRail = rail;
@@ -1279,7 +1280,7 @@ export class PdfInkView extends InkWritingView {
     };
     if (this.pageManagement) {
       add("trash-2", "Delete selected pages", () => this.deleteSelectedPages(),
-        this.selectedPageIds.size === 0 || this.selectedPageIds.size >= (this.sidecar?.notePages.length ?? 0) || this.editingLocked());
+        this.selectedPageIds.size === 0 || this.editingLocked());
       add("x", "Done managing pages", () => this.setPageManagement(false));
     } else {
       add("list-checks", "Manage pages", () => this.setPageManagement(true), this.editingLocked() || !this.sidecar);
@@ -1300,17 +1301,20 @@ export class PdfInkView extends InkWritingView {
   }
 
   private deleteSelectedPages(): void {
-    if (!this.pageManagement || this.editingLocked() || !this.sidecar) return;
+    const sidecar = this.sidecar;
+    if (!this.pageManagement || this.editingLocked() || !sidecar) return;
     const selected = new Set(this.selectedPageIds);
-    if (selected.size === 0 || selected.size >= this.sidecar.notePages.length) return;
-    const currentId = this.sidecar.notePages[this.noteIndex]?.id;
-    const deletedBeforeCurrent = this.sidecar.notePages.slice(0, this.noteIndex).filter((page) => selected.has(page.id)).length;
+    const ids = sidecar.notePages.filter((page) => selected.has(page.id)).map((page) => page.id);
+    if (ids.length === 0) return;
+    const currentId = sidecar.notePages[this.noteIndex]?.id;
+    const deletedBeforeCurrent = sidecar.notePages.slice(0, this.noteIndex).filter((page) => selected.has(page.id)).length;
     this.withPageUndo(() => {
-      const ids = this.sidecar!.notePages.filter((page) => selected.has(page.id)).map((page) => page.id);
-      if (ids.length !== selected.size || ids.some((id) => !deleteNotePage(this.sidecar!, id))) return false;
-      const retainedIndex = currentId ? this.sidecar!.notePages.findIndex((page) => page.id === currentId) : -1;
+      // Keep one handwriting page while the selected source pages are hidden.
+      if (ids.length === sidecar.notePages.length) insertBlankNotePageAt(sidecar, sidecar.notePages.length);
+      for (const id of ids) deleteNotePage(sidecar, id);
+      const retainedIndex = currentId ? sidecar.notePages.findIndex((page) => page.id === currentId) : -1;
       this.noteIndex = retainedIndex >= 0
-        ? retainedIndex : Math.max(0, Math.min(this.noteIndex - deletedBeforeCurrent, this.sidecar!.notePages.length - 1));
+        ? retainedIndex : Math.max(0, Math.min(this.noteIndex - deletedBeforeCurrent, sidecar.notePages.length - 1));
       return true;
     }, "delete selected pages");
     this.selectedPageIds.clear();
@@ -1782,19 +1786,16 @@ export class PdfInkView extends InkWritingView {
 
   /** The document proxy already loaded for the canvas also owns text extraction. */
   private pdfSearchSource(doc: PdfJsDocument): PdfSearchSource {
-    return { pageCount: doc.numPages, readPage: (sourceIndex) => this.readPdfText(doc, sourceIndex) };
+    const visible = this.sidecar ? new Set(this.sidecar.notePages.map((page) => page.sourceIndex)) : null;
+    return { pageCount: doc.numPages, readPage: (sourceIndex) => !visible || visible.has(sourceIndex)
+      ? this.readPdfText(doc, sourceIndex) : Promise.resolve(null) };
   }
 
   private readPdfText(doc: PdfJsDocument, sourceIndex: number): Promise<PdfTextPage | null> {
-    const extract = async () => {
-      const page = await doc.getPage(sourceIndex + 1);
-      const content = await page.getTextContent?.();
-      return content ? new PdfTextPage(content, page.getViewport({ scale: 1 })) : null;
-    };
-    if (doc !== this.pdfDoc) return extract();
+    if (doc !== this.pdfDoc) return readPdfPageText(doc, sourceIndex);
     const existing = this.textPages.get(sourceIndex);
     if (existing) this.textPages.delete(sourceIndex);
-    const text = existing ?? extract().catch((error) => {
+    const text = existing ?? readPdfPageText(doc, sourceIndex).catch((error) => {
       if (this.textPages.get(sourceIndex) === text) this.textPages.delete(sourceIndex);
       throw error;
     });
@@ -1806,29 +1807,11 @@ export class PdfInkView extends InkWritingView {
     return text;
   }
 
-  private async openPdfSearchSource(file: TFile, signal: AbortSignal): Promise<PdfSearchSource> {
-    const open = this.app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK).map((leaf) => leaf.view)
+  static async openWorkspacePdfSource(app: App, file: TFile, signal: AbortSignal, library?: PdfJsLib): Promise<PdfSearchSource> {
+    const open = app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK).map((leaf) => leaf.view)
       .find((view): view is PdfInkView => view instanceof PdfInkView && view.file === file && !!view.pdfDoc);
     if (open?.pdfDoc) return open.pdfSearchSource(open.pdfDoc);
-    const bytes = await this.app.vault.readBinary(file);
-    const library = this.pdfjs ?? (await loadPdfJs()) as PdfJsLib;
-    if (signal.aborted) throw new Error("PDF search cancelled");
-    const task = library.getDocument({ data: bytes });
-    let closing: Promise<void> | undefined;
-    const close = () => closing ??= task.destroy?.() ?? task.promise.then((doc) => doc.destroy());
-    const stop = () => { void close().catch(() => undefined); };
-    signal.addEventListener("abort", stop, { once: true });
-    try {
-      const doc = await task.promise;
-      return { ...this.pdfSearchSource(doc), close: () => {
-        signal.removeEventListener("abort", stop);
-        return close();
-      } };
-    } catch (error) {
-      signal.removeEventListener("abort", stop);
-      stop();
-      throw error;
-    }
+    return openPdfSearchDocument(app.vault, file, signal, library);
   }
 
   private async revealPdfSearchResult(result: PdfSearchResult, query: string): Promise<void> {
@@ -1836,14 +1819,19 @@ export class PdfInkView extends InkWritingView {
       await this.showPdfSearchResult(result, query);
       return;
     }
-    const file = this.app.vault.getAbstractFileByPath(result.path);
+    await PdfInkView.revealWorkspacePdfMatch(this.app, result, query, this.openSearchFile);
+  }
+
+  static async revealWorkspacePdfMatch(app: App, result: PdfSearchResult, query: string,
+    openFile?: (file: TFile) => Promise<PdfInkView | null>): Promise<void> {
+    const file = app.vault.getAbstractFileByPath(result.path);
     if (!(file instanceof TFile) || file.extension.toLowerCase() !== "pdf") throw new Error("PDF no longer exists");
-    const view = await this.openSearchFile?.(file);
+    const view = await openFile?.(file);
     if (!view) throw new Error("Could not open PDF handwriting");
     await view.showPdfSearchResult(result, query, true);
   }
 
-  private async showPdfSearchResult(result: PdfSearchResult, query: string, openPanel = false): Promise<void> {
+  private async showPdfSearchResult(result: PdfSearchResult, query: string, fromOtherFile = false): Promise<void> {
     const doc = this.pdfDoc;
     if (!doc || this.file?.path !== result.path) throw new Error("PDF is unavailable");
     const request = ++this.searchNavigation;
@@ -1864,7 +1852,10 @@ export class PdfInkView extends InkWritingView {
       if (request !== this.searchNavigation || doc !== this.pdfDoc) return;
       this.sourcePages[index] = sourcePageGeometry(page);
     }
-    if (openPanel) this.searchPanel?.open(query, true);
+    if (fromOtherFile) {
+      this.searchPanel?.close(false, true);
+      this.searchPanel?.setQuery(query);
+    }
     this.searchHighlight = result;
     this.textLayer?.clearSelection();
     if (index !== this.noteIndex) await this.explicitNavigateToPageIndex(index);

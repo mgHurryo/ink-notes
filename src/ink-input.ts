@@ -45,3 +45,27 @@ export function registerDocumentPointerEndEvents(
     unbind();
   });
 }
+/** A horizontal drag belongs to the panel, while a tap or native vertical
+ * scroll keeps its normal events for the WebView and host. */
+export function containHorizontalTouches(surface: HTMLElement): void {
+  let contact: { id: number; x: number; y: number; horizontal: boolean } | undefined;
+  surface.addEventListener("touchstart", (event) => {
+    const touch = event.touches.length === 1 ? event.touches[0] : undefined;
+    contact = touch ? { id: touch.identifier, x: touch.clientX, y: touch.clientY, horizontal: false } : undefined;
+  }, { passive: true });
+  surface.addEventListener("touchmove", (event) => {
+    const touch = event.touches.length === 1 ? event.touches[0] : undefined;
+    if (!contact || !touch || touch.identifier !== contact.id) return;
+    const dx = Math.abs(touch.clientX - contact.x), dy = Math.abs(touch.clientY - contact.y);
+    if (dx > 6 && dx > dy) contact.horizontal = true;
+    if (!contact.horizontal) return;
+    event.stopPropagation();
+    if (event.cancelable) event.preventDefault();
+  }, { passive: false });
+  const finish = (event: TouchEvent) => {
+    if (contact?.horizontal) event.stopPropagation();
+    contact = undefined;
+  };
+  surface.addEventListener("touchend", finish, { passive: true });
+  surface.addEventListener("touchcancel", finish, { passive: true });
+}
