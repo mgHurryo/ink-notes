@@ -1716,7 +1716,7 @@ export abstract class InkWritingView extends FileView {
     return true;
   }
 
-  private endDesktopPan(commit = false): void {
+  protected endDesktopPan(commit = false): void {
     const pan = this.desktopPan;
     this.desktopPan = null;
     this.inputScroller()?.classList.remove("ink-panning");

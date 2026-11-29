@@ -231,11 +231,11 @@ void (async () => {
         return { bytes: bytes.length, images };
       } };
   document.documentElement.dataset.inkReady = "true";
-  (window as any).__inkNotesPreview.openPdf = async () => {
+  (window as any).__inkNotesPreview.openPdf = async (withText = false) => {
     await view.onClose();
     for (const cleanup of (view as any).cleanups.splice(0)) cleanup();
     view.contentEl.className = "";
-    const pdf = await openPdfPreview();
+    const pdf = await openPdfPreview(withText);
     (window as any).__inkNotesPreview.view = pdf;
   };
   if (new URLSearchParams(location.search).has("notebooks")) {
