@@ -6,7 +6,7 @@ import type { InkStroke } from "../src/model";
 import type { NotebookStore } from "../src/storage";
 import { InkWorkerService } from "../src/worker-service";
 import { drawInkStroke } from "../src/rendering";
-import { TFile } from "obsidian";
+import { Platform, TFile } from "obsidian";
 import { NotebookSuggestModal } from "../src/notebook-modal";
 import { discoverNotebooks } from "../src/storage";
 import type { WorkspaceLeaf } from "obsidian";
@@ -16,7 +16,7 @@ import { StickySearchModal } from "../src/sticky-index";
 import { exportNotebookPdf, exportHandwrittenPdf } from "../src/pdf-export";
 import { createSidecar } from "../src/pdf-sidecar";
 import { PDFDocument, degrees } from "pdf-lib";
-import { openPdfPreview } from "./pdf-preview";
+import { openPdfPreview, previewVaultPdfSearch } from "./pdf-preview";
 
 type RendererComparisonMode = "pen" | "highlighter" | "stroke-eraser" | "circle-eraser" | "square-eraser" | "lasso";
 
@@ -102,6 +102,18 @@ const workers = new InkWorkerService((message) => console.warn(message));
 (window as any).__inkNotesStorage = { encode: serializeStoredJson, decode: parseStoredJson };
 const view = new InkView({} as WorkspaceLeaf, store as unknown as NotebookStore, workers);
 view.useImageLibrary(new ImageLibraryStore(imageVaultApp()));
+if (new URLSearchParams(location.search).has("ios-host")) {
+  Platform.isIosApp = true;
+  document.body.classList.add("is-mobile", "is-ios");
+  view.configureVaultPdfSearch(previewVaultPdfSearch(async (file) => {
+    await view.onClose();
+    for (const cleanup of (view as any).cleanups.splice(0)) cleanup();
+    view.contentEl.className = "";
+    const pdf = await openPdfPreview(true, file.path);
+    (window as any).__inkNotesPreview.view = pdf;
+    return pdf;
+  }));
+}
 void (async () => {
   await view.setState({ readingMode: false }, { history: false });
   await view.onOpen();

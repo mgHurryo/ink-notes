@@ -1,4 +1,4 @@
-import { Notice, Scope, TFile, WorkspaceLeaf, setIcon } from "obsidian";
+import { Notice, Platform, Scope, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import { intervalStats } from "./diagnostics";
 import {
   InkNotebook,
@@ -7,6 +7,7 @@ import {
   PageFlag,
   PaperStyle,
   createNotebook,
+  createPage,
   mergeNotebooks,
   newId,
   normalizeNotebook,
@@ -17,7 +18,7 @@ import { NotebookStore } from "./storage";
 import { reconcileNotebook } from "./notebook-reconciliation";
 import { exportNotebookPdf, exportPathFor, notebookHasInk } from "./pdf-export";
 import { paintPageImages } from "./image-library";
-import { registerDocumentPointerEndEvents } from "./ink-input";
+import { containHorizontalTouches, registerDocumentPointerEndEvents } from "./ink-input";
 import { InkWritingView, InkPointerSample, QUEUED_PAGE_SWIPE_DURATION_MS, SPARSE_SAMPLE_INTERVAL_MS } from "./ink-writing";
 import { cloneStroke } from "./ink-geometry";
 import type { EditCommand } from "./ink-writing";
@@ -39,7 +40,8 @@ export {
   distance,
 } from "./ink-geometry";
 import { canvasResolution, drawInkStroke, scaledStroke, STROKE_WIDTH_REFERENCE } from "./rendering";
-import { applyStoredRailWidth, isolateRailTouchGestures, mountRailResizer } from "./rail-resizer";
+import { applyStoredRailWidth, mountRailResizer } from "./rail-resizer";
+import { PdfSearchPanel, type PdfSearchContext } from "./pdf-search";
 import {
   RailTagFilters,
   openTagPopover,
@@ -91,6 +93,8 @@ export class InkView extends InkWritingView {
   private notebook: InkNotebook = createNotebook();
   private pageIndex = 0;
   private root!: HTMLElement;
+  private vaultPdfSearchContext?: PdfSearchContext;
+  private vaultPdfSearch?: PdfSearchPanel;
   private pageBaseWidth = 1;
   private pageRuleWidth = 1;
   private pageBaseHeight = 1;
@@ -138,7 +142,16 @@ export class InkView extends InkWritingView {
     this.workers = workers;
     if (toolState) this.useSharedToolState(toolState);
     this.scope = new Scope(this.app.scope);
+    this.scope.register(["Mod"], "f", () => {
+      if (!this.vaultPdfSearch || this.nativeMenuOpen()) return;
+      this.openPdfSearch();
+      return false;
+    });
   }
+
+  configureVaultPdfSearch(context: PdfSearchContext): void { this.vaultPdfSearchContext = context; }
+
+  openPdfSearch(): void { this.vaultPdfSearch?.open(); }
 
   getViewType(): string { return VIEW_TYPE_INK; }
   getDisplayText(): string { return this.file?.basename ?? this.notebook.title; }
@@ -154,13 +167,8 @@ export class InkView extends InkWritingView {
     this.root.empty();
     this.root.addClass("ink-notes-view");
     this.root.addClass("ink-rail-hidden");
-    // Obsidian turns hovered aria-labels into tooltips. Name this region
-    // without making the entire writing surface a tooltip target.
+    // The view header and the named toolbar already identify the editor.
     this.root.removeAttribute("aria-label");
-    this.root.setAttribute("role", "region");
-    this.root.setAttribute("aria-labelledby", this.root.createSpan({
-      cls: "ink-notebook-name", text: "Ink Notes", attr: { id: newId("ink-notebook-region") },
-    }).id);
     this.root.createDiv({ cls: "ink-toolbar", attr: { role: "toolbar", "aria-label": "Ink tools" } });
     this.root.createSpan({ cls: "ink-page-status", attr: { "aria-live": "polite" } });
     this.renderToolbar();
@@ -174,6 +182,8 @@ export class InkView extends InkWritingView {
   }
 
   async onClose(): Promise<void> {
+    this.vaultPdfSearch?.close();
+    this.vaultPdfSearch = undefined;
     this.notebookLoadGeneration += 1;
     this.hideNotebookLoadFeedback();
     this.disposeZoomHud();
@@ -402,6 +412,7 @@ export class InkView extends InkWritingView {
   private renderToolbar(): void {
     const toolbar = this.root.querySelector<HTMLElement>(".ink-toolbar")!;
     toolbar.empty();
+    toolbar.toggleClass("ink-ios-toolbar", Platform.isIosApp);
     const start = toolbar.createDiv({ cls: "ink-toolbar-start" });
     const navigation = this.addToolbarSection(start, "Pages");
     const toggle = this.addIconButton(navigation, "panel-left", "Pages", () => {
@@ -420,6 +431,11 @@ export class InkView extends InkWritingView {
     this.buildWritingSections(toolbar, start);
     const document_ = this.addToolbarSection(toolbar, "Document");
     this.buildReadingModeButton(document_);
+    if (this.vaultPdfSearchContext) {
+      toolbar.addClass("ink-toolbar-has-search");
+      const search = this.addIconButton(document_, "search", "Search PDFs", () => this.vaultPdfSearch?.toggle());
+      this.vaultPdfSearch = new PdfSearchPanel(this.root, toolbar, search, this.vaultPdfSearchContext);
+    }
     this.addIconButton(document_, "plus", "Add page", (event) => this.openPageInsertMenu(event,
       this.pageIndex, this.notebook.pages.length, (index) => this.addPage(index))).classList.add("ink-edit-only");
     this.addIconButton(document_, "download", "Export as PDF", () => void this.exportNotebookCopy());
@@ -453,7 +469,7 @@ export class InkView extends InkWritingView {
   private renderCanvas(): void {
     const workspace = this.root.createDiv({ cls: "ink-workspace" });
     const rail = workspace.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "Notebook pages" } });
-    isolateRailTouchGestures(rail);
+    containHorizontalTouches(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     applyStoredRailWidth(rail);
@@ -581,13 +597,13 @@ export class InkView extends InkWritingView {
     const actions = rail.createDiv({ cls: "ink-rail-actions", attr: { role: "group", "aria-label": "Current page actions" } });
     if (this.pageManagement) {
       this.addIconButton(actions, "trash-2", "Delete selected pages", () => this.deleteSelectedPages(),
-        this.selectedPageIds.size === 0 || this.selectedPageIds.size >= this.notebook.pages.length);
+        this.selectedPageIds.size === 0);
       this.addIconButton(actions, "x", "Done managing pages", () => this.setPageManagement(false));
     } else {
-      this.addIconButton(actions, "chevron-up", "Move current page up", () => this.moveCurrentPage(-1), this.pageIndex === 0);
-      this.addIconButton(actions, "chevron-down", "Move current page down", () => this.moveCurrentPage(1), this.pageIndex === this.notebook.pages.length - 1);
-      this.addIconButton(actions, "copy", "Duplicate current page", () => this.duplicateCurrentPage());
-      this.addIconButton(actions, "trash-2", "Delete current page", () => this.deleteCurrentPage(), this.notebook.pages.length <= 1);
+      this.addIconButton(actions, "chevron-up", "Move current page up", () => this.moveCurrentPage(-1), this.readingMode || this.pageIndex === 0);
+      this.addIconButton(actions, "chevron-down", "Move current page down", () => this.moveCurrentPage(1), this.readingMode || this.pageIndex === this.notebook.pages.length - 1);
+      this.addIconButton(actions, "copy", "Duplicate current page", () => this.duplicateCurrentPage(), this.readingMode);
+      this.addIconButton(actions, "trash-2", "Delete current page", () => this.deleteCurrentPage(), this.readingMode || this.notebook.pages.length <= 1);
       this.addIconButton(actions, "list-checks", "Manage pages", () => this.setPageManagement(true), this.readingMode);
     }
     const thumbs = rail.createDiv({ cls: "ink-rail-thumbs" });
@@ -633,7 +649,7 @@ export class InkView extends InkWritingView {
         this.openThumbTagPopover(button.querySelector<HTMLElement>(":scope > .ink-thumb-tag-button") ?? button);
       });
       button.addEventListener("click", () => this.pageManagement
-        ? this.togglePageSelection(page.id) : this.explicitNavigateToPage(page.id));
+        ? this.togglePageSelection(page.id, button) : this.explicitNavigateToPage(page.id));
       this.scheduleThumbnail(canvas, page);
     });
     mountRailResizer(rail, { onDragEnd: () => {
@@ -1701,17 +1717,24 @@ export class InkView extends InkWritingView {
     this.renderPageRail();
   }
 
-  private togglePageSelection(pageId: string): void {
+  private togglePageSelection(pageId: string, button: HTMLElement): void {
     if (!this.pageManagement || this.readingMode) return;
     if (this.selectedPageIds.has(pageId)) this.selectedPageIds.delete(pageId);
     else this.selectedPageIds.add(pageId);
-    this.renderPageRail();
+    const selected = this.selectedPageIds.has(pageId);
+    button.toggleClass("is-selected", selected);
+    button.setAttribute("aria-pressed", String(selected));
+    button.setAttribute("aria-selected", String(selected));
+    const count = this.root.querySelector(".ink-rail-count");
+    if (count) count.textContent = `${this.selectedPageIds.size} selected`;
+    const remove = this.root.querySelector<HTMLButtonElement>('.ink-rail-actions [aria-label="Delete selected pages"]');
+    if (remove) remove.disabled = this.selectedPageIds.size === 0;
   }
 
   private deleteSelectedPages(): void {
     if (this.readingMode || !this.pageManagement) return;
     const selected = new Set(this.selectedPageIds);
-    if (selected.size === 0 || selected.size >= this.notebook.pages.length) return;
+    if (selected.size === 0) return;
     this.finishPointerInput(false);
     const beforePageId = this.currentPage().id;
     const removedBeforeCurrent = this.notebook.pages
@@ -1724,6 +1747,8 @@ export class InkView extends InkWritingView {
       deleted.push({ page, index });
     });
     this.notebook.pages = this.notebook.pages.filter((page) => !selected.has(page.id));
+    const replacement = this.notebook.pages.length === 0 ? createPage("Page 1", "ruled", now) : undefined;
+    if (replacement) this.notebook.pages.push(replacement);
     this.pageIndex = this.notebook.pages.some((page) => page.id === beforePageId)
       ? this.notebook.pages.findIndex((page) => page.id === beforePageId)
       : Math.max(0, Math.min(this.pageIndex - removedBeforeCurrent, this.notebook.pages.length - 1));
@@ -1735,11 +1760,13 @@ export class InkView extends InkWritingView {
     // deletes the command's redo replays, and the undo restores the kept page
     // objects — no whole-notebook snapshot round trip per history step.
     const afterPageId = this.currentPage().id;
+    if (replacement) this.queueWorkerOperation({ type: "page-operation", action: "add", page: clonePage(replacement),
+      pageOrder: [...this.notebook.pageOrder], pageOrderUpdatedAt: now, notebookUpdatedAt: now });
     for (const { page } of deleted) {
       this.queueWorkerOperation({ type: "page-operation", action: "delete", pageId: page.id, deletedAt: now,
         pageOrder: [...this.notebook.pageOrder], pageOrderUpdatedAt: now, notebookUpdatedAt: now });
     }
-    this.pushCommand(this.pageDeletionCommand(deleted, beforePageId, afterPageId));
+    this.pushCommand(this.pageDeletionCommand(deleted, beforePageId, afterPageId, replacement));
     this.selectedPageIds.clear();
     this.pageManagement = false;
     this.resetPageView();
@@ -1819,7 +1846,8 @@ export class InkView extends InkWritingView {
    *  tombstoned again in the meantime (complementary deletions, external
    *  merges) revives under a fresh id, because a tombstoned page id must
    *  never be revived. */
-  private pageDeletionCommand(deleted: Array<{ page: InkPage; index: number }>, beforePageId: string, afterPageId: string): EditCommand {
+  private pageDeletionCommand(deleted: Array<{ page: InkPage; index: number }>, beforePageId: string, afterPageId: string,
+    replacement?: InkPage): EditCommand {
     const current = new Map(deleted.map(({ page }) => [page.id, page]));
     const currentId = (pageId: string): string => current.get(pageId)?.id ?? pageId;
     return {
@@ -1836,6 +1864,11 @@ export class InkView extends InkWritingView {
           }
           this.notebook.pages.splice(Math.max(0, Math.min(index, this.notebook.pages.length)), 0, restored);
         }
+        if (replacement) {
+          const replacementId = replacement.id;
+          this.notebook.pages = this.notebook.pages.filter((page) => page.id !== replacementId);
+          this.notebook.deletedPages[replacementId] = now;
+        }
         this.pageIndex = Math.max(0, this.notebook.pages.findIndex((candidate) => candidate.id === currentId(beforePageId)));
         if (this.currentPage().id !== previousPageId) this.resetPageView();
         const pageOrder = this.notebook.pages.map((candidate) => candidate.id);
@@ -1847,24 +1880,32 @@ export class InkView extends InkWritingView {
           this.queueWorkerOperation({ type: "page-operation", action: "restore", page: clonePage(current.get(page.id)!),
             pageOrder, pageOrderUpdatedAt: now, notebookUpdatedAt: now });
         }
+        if (replacement) this.queueWorkerOperation({ type: "page-operation", action: "delete", pageId: replacement.id,
+          deletedAt: now, pageOrder, pageOrderUpdatedAt: now, notebookUpdatedAt: now });
       },
       redo: () => {
         this.destroySwipeStage();
         this.pageNavigationGeneration += 1;
         const now = Date.now();
         const previousPageId = this.currentPage().id;
+        if (replacement) {
+          replacement = clonePageAsNew(replacement, replacement.title, now);
+          this.notebook.pages.push(replacement);
+        }
         for (const { page } of deleted) {
           const id = currentId(page.id);
           this.notebook.pages = this.notebook.pages.filter((candidate) => candidate.id !== id);
           this.notebook.deletedPages[id] = Math.max(this.notebook.deletedPages[id] ?? 0, now);
         }
-        this.pageIndex = Math.max(0, this.notebook.pages.findIndex((candidate) => candidate.id === currentId(afterPageId)));
+        this.pageIndex = Math.max(0, this.notebook.pages.findIndex((candidate) => candidate.id === (replacement?.id ?? currentId(afterPageId))));
         if (this.currentPage().id !== previousPageId) this.resetPageView();
         const pageOrder = this.notebook.pages.map((candidate) => candidate.id);
         this.notebook.pageOrder = pageOrder;
         this.notebook.pageOrderUpdatedAt = now;
         this.notebook.updatedAt = now;
         this.dirtyRevision += 1;
+        if (replacement) this.queueWorkerOperation({ type: "page-operation", action: "add", page: clonePage(replacement),
+          pageOrder, pageOrderUpdatedAt: now, notebookUpdatedAt: now });
         for (const { page } of deleted) {
           this.queueWorkerOperation({ type: "page-operation", action: "delete", pageId: currentId(page.id),
             deletedAt: now, pageOrder, pageOrderUpdatedAt: now, notebookUpdatedAt: now });

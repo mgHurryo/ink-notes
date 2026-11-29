@@ -1,5 +1,7 @@
-import { Notice, TFile, type Vault } from "obsidian";
-import type { PdfTextExcerpt, PdfTextPage, PdfTextRange } from "./pdf-text";
+import { Notice, loadPdfJs, setIcon, type TFile, type Vault } from "obsidian";
+import { newId } from "./model";
+import { PdfTextPage, type PdfJsTextContent, type PdfJsViewport, type PdfTextExcerpt, type PdfTextRange } from "./pdf-text";
+import { containHorizontalTouches } from "./ink-input";
 
 export interface PdfSearchResult {
   path: string;
@@ -12,6 +14,48 @@ export interface PdfSearchSource {
   pageCount: number;
   readPage(index: number): Promise<PdfTextPage | null>;
   close?(): Promise<void>;
+}
+
+interface PdfTextDocument {
+  numPages: number;
+  getPage(number: number): Promise<{
+    getTextContent?(): Promise<PdfJsTextContent>;
+    getViewport(options: { scale: number }): PdfJsViewport;
+  }>;
+  destroy(): Promise<void>;
+}
+
+interface PdfSearchLoader {
+  getDocument(options: { data: ArrayBuffer }): { promise: Promise<PdfTextDocument>; destroy?(): Promise<void> };
+}
+
+export async function readPdfPageText(doc: PdfTextDocument, sourceIndex: number): Promise<PdfTextPage | null> {
+  const page = await doc.getPage(sourceIndex + 1);
+  const content = await page.getTextContent?.();
+  return content ? new PdfTextPage(content, page.getViewport({ scale: 1 })) : null;
+}
+
+export async function openPdfSearchDocument(vault: Vault, file: TFile, signal: AbortSignal,
+  loadedLibrary?: PdfSearchLoader): Promise<PdfSearchSource> {
+  const bytes = await vault.readBinary(file);
+  const library = loadedLibrary ?? (await loadPdfJs()) as PdfSearchLoader;
+  if (signal.aborted) throw new Error("PDF search cancelled");
+  const task = library.getDocument({ data: bytes });
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= task.destroy?.() ?? task.promise.then((doc) => doc.destroy());
+  const stop = () => { void close().catch(() => undefined); };
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    const doc = await task.promise;
+    return { pageCount: doc.numPages, readPage: (index) => readPdfPageText(doc, index), close: () => {
+      signal.removeEventListener("abort", stop);
+      return close();
+    } };
+  } catch (error) {
+    signal.removeEventListener("abort", stop);
+    stop();
+    throw error;
+  }
 }
 
 interface ScanReport { failed: boolean; hasText: boolean }
@@ -69,70 +113,107 @@ export async function prioritizeVaultPdfs(files: TFile[], query: string, host: W
   }
 }
 
-interface SearchContext {
+export interface PdfSearchContext {
   vault: Vault;
-  current(): { path: string; source: PdfSearchSource } | null;
+  current?(): { path: string; source: PdfSearchSource } | null;
   openSource(file: TFile, signal: AbortSignal): Promise<PdfSearchSource>;
   reveal(result: PdfSearchResult, query: string): Promise<void>;
-  clearHighlight(): void;
-  onVisibility(visible: boolean): void;
-  restoreFocus(): void;
+  clearHighlight?(): void;
 }
 
 export class PdfSearchPanel {
   private readonly panel: HTMLElement;
   private readonly input: HTMLInputElement;
-  private readonly scope: HTMLInputElement;
+  private readonly scope?: HTMLInputElement;
   private readonly results: HTMLElement;
   private readonly status: HTMLElement;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private request: AbortController | undefined;
+  private openEvents?: AbortController;
+  private toolbarObserver?: ResizeObserver;
 
-  constructor(parent: HTMLElement, private readonly context: SearchContext) {
-    this.panel = parent.createDiv({ cls: "ink-pdf-search", attr: { role: "search", "aria-label": "PDF text search", hidden: "" } });
+  constructor(parent: HTMLElement, private readonly toolbar: HTMLElement, private readonly trigger: HTMLElement,
+    private readonly context: PdfSearchContext) {
+    const id = newId("ink-pdf-search");
+    this.panel = parent.createDiv({ cls: "ink-pdf-search", attr: { id, role: "search", "aria-labelledby": `${id}-name`, hidden: "" } });
+    this.panel.createSpan({ text: "PDF text search", attr: { id: `${id}-name`, hidden: "" } });
+    this.trigger.setAttribute("aria-controls", id);
+    this.trigger.setAttribute("aria-expanded", "false");
+    this.trigger.setAttribute("aria-keyshortcuts", "Control+F Meta+F");
     const fields = this.panel.createDiv({ cls: "ink-pdf-search-fields" });
-    this.input = fields.createEl("input", { attr: { type: "search", placeholder: "Find in PDF", "aria-label": "Find in PDF" } });
-    const label = fields.createEl("label");
-    this.scope = label.createEl("input", { attr: { type: "checkbox" } });
-    label.createSpan({ text: "Include vault PDFs" });
-    fields.createEl("button", { text: "Close", attr: { type: "button", "aria-label": "Close PDF search" } })
-      .addEventListener("click", () => this.close(true));
-    this.status = this.panel.createDiv({ cls: "ink-pdf-search-status", attr: { role: "status" } });
+    const labelText = context.current ? "Find in PDF" : "Search vault PDFs";
+    const field = fields.createEl("label", { cls: "ink-pdf-search-field" });
+    setIcon(field.createSpan({ attr: { "aria-hidden": "true" } }), "search");
+    field.createSpan({ text: labelText, attr: { id: `${id}-label`, hidden: "" } });
+    this.input = field.createEl("input", { attr: { type: "search", placeholder: labelText, "aria-labelledby": `${id}-label` } });
+    const close = fields.createEl("button", { cls: "ink-icon-button", attr: { type: "button", "aria-label": "Close PDF search" } });
+    setIcon(close.createSpan({ cls: "ink-button-icon", attr: { "aria-hidden": "true" } }), "x");
+    close.addEventListener("click", () => this.close(true));
+    const meta = this.panel.createDiv({ cls: "ink-pdf-search-meta" });
+    this.status = meta.createDiv({ cls: "ink-pdf-search-status", attr: { role: "status" } });
+    if (context.current) {
+      const label = meta.createEl("label", { cls: "ink-pdf-search-scope" });
+      this.scope = label.createEl("input", { attr: { type: "checkbox" } });
+      label.createSpan({ text: "Include vault PDFs" });
+    }
     this.results = this.panel.createDiv({ cls: "ink-pdf-search-results" });
     this.input.addEventListener("input", (event) => { if (!(event as InputEvent).isComposing) this.schedule(); });
     this.input.addEventListener("compositionend", () => this.schedule());
-    this.scope.addEventListener("change", () => this.schedule(0));
+    this.scope?.addEventListener("change", () => this.schedule(0));
     this.panel.addEventListener("keydown", (event) => this.onKeyDown(event));
-    // Results are scrollable on touch devices and live inside app chrome.
-    for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
-      this.panel.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
-    }
+    containHorizontalTouches(this.panel);
   }
 
-  open(query?: string, fromOtherFile = false): void {
+  toggle(): void {
+    if (this.panel.hidden) this.open();
+    else this.close(true);
+  }
+
+  setQuery(query: string): void {
+    this.input.value = query.replace(/\s+/g, " ");
+  }
+
+  open(query?: string): void {
     const wasHidden = this.panel.hidden;
     this.panel.hidden = false;
-    this.context.onVisibility(true);
-    if (query !== undefined) this.input.value = query.replace(/\s+/g, " ");
-    if (fromOtherFile) this.scope.checked = false;
-    this.input.focus();
+    this.trigger.setAttribute("aria-expanded", "true");
+    if (query !== undefined) this.setQuery(query);
+    if (wasHidden) this.trackOpenPanel();
+    this.input.focus({ preventScroll: true });
     this.input.select();
-    if (wasHidden || query !== undefined) this.schedule(0, !fromOtherFile);
+    if (wasHidden || query !== undefined) this.schedule(0, query !== undefined);
   }
 
-  close(focus = false): void {
+  close(focus = false, keepHighlight = false): void {
     const wasOpen = !this.panel.hidden;
     this.cancel();
+    this.openEvents?.abort();
+    this.toolbarObserver?.disconnect();
     this.panel.hidden = true;
     this.results.replaceChildren();
     this.status.textContent = "";
-    this.context.onVisibility(false);
-    this.context.clearHighlight();
-    if (focus && wasOpen) this.context.restoreFocus();
+    this.trigger.setAttribute("aria-expanded", "false");
+    if (!keepHighlight) this.context.clearHighlight?.();
+    if (focus && wasOpen) this.trigger.focus({ preventScroll: true });
+  }
+
+  private trackOpenPanel(): void {
+    const position = () => this.panel.style.setProperty("--ink-search-top", `${this.toolbar.offsetTop + this.toolbar.offsetHeight + 8}px`);
+    position();
+    this.toolbarObserver ??= new ResizeObserver(position);
+    this.toolbarObserver.observe(this.toolbar);
+    const events = this.openEvents = new AbortController();
+    const dismiss = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && !this.panel.contains(target) && !this.trigger.contains(target)) this.close(false, true);
+    };
+    for (const type of ["pointerdown", "touchstart", "focusin"]) {
+      this.panel.ownerDocument.addEventListener(type, dismiss, { capture: true, passive: true, signal: events.signal });
+    }
   }
 
   refresh(): void {
-    if (!this.panel.hidden) this.schedule(0);
+    if (!this.panel.hidden) this.schedule(0, false);
   }
 
   private cancel(): void {
@@ -145,7 +226,7 @@ export class PdfSearchPanel {
     this.cancel();
     this.results.replaceChildren();
     this.status.textContent = "";
-    if (clearHighlight) this.context.clearHighlight();
+    if (clearHighlight) this.context.clearHighlight?.();
     const query = this.input.value.trim();
     if (!query) return;
     const request = this.request = new AbortController();
@@ -157,8 +238,8 @@ export class PdfSearchPanel {
   }
 
   private async search(query: string, signal: AbortSignal): Promise<void> {
-    const current = this.context.current();
-    if (!current) { this.status.textContent = "Waiting for PDF to load"; return; }
+    const current = this.context.current?.();
+    if (this.context.current && !current) { this.status.textContent = "Waiting for PDF to load"; return; }
     let count = 0, failedFiles = 0;
     const group = (label: string) => {
       let list: HTMLElement | undefined;
@@ -170,28 +251,35 @@ export class PdfSearchPanel {
           list = section.createEl("ul");
         }
         count++;
-        const title = result.path === current.path ? `Page ${result.sourceIndex + 1}` : `${result.path} · Page ${result.sourceIndex + 1}`;
         const button = list.createEl("li").createEl("button", { attr: { type: "button" } });
-        button.createEl("strong", { text: title });
-        const excerpt = button.createSpan();
+        button.createSpan({ cls: "ink-pdf-search-page", text: `Page ${result.sourceIndex + 1}` });
+        const content = button.createSpan({ cls: "ink-pdf-search-content" });
+        if (result.path !== current?.path) content.createEl("strong", { text: result.path });
+        const excerpt = content.createSpan({ cls: "ink-pdf-search-excerpt" });
         excerpt.append(result.excerpt.before);
         excerpt.createEl("mark", { text: result.excerpt.match });
         excerpt.append(result.excerpt.after);
         button.addEventListener("click", () => {
+          this.close(true, true);
           void this.context.reveal(result, query).catch(() => new Notice("Could not open this PDF search result"));
         });
         return count < SEARCH_LIMIT;
       };
     };
-    this.status.textContent = "Searching current PDF…";
-    const report = await scanPdfText(current.source, current.path, query, signal, group("Current PDF"));
-    failedFiles += Number(report.failed);
+    let currentHasText = true;
+    if (current) {
+      this.status.textContent = "Searching current PDF…";
+      const report = await scanPdfText(current.source, current.path, query, signal, group("Current PDF"));
+      failedFiles += Number(report.failed);
+      currentHasText = report.hasText;
+    }
     if (signal.aborted) return;
-    if (this.scope.checked && count < SEARCH_LIMIT) {
+    const searchVault = !current || this.scope?.checked;
+    if (searchVault && count < SEARCH_LIMIT) {
       this.status.textContent = "Searching vault PDFs…";
-      const files = this.context.vault.getFiles().filter((file) => file.extension.toLowerCase() === "pdf" && file.path !== current.path);
+      const files = this.context.vault.getFiles().filter((file) => file.extension.toLowerCase() === "pdf" && file.path !== current?.path);
       const ordered = await prioritizeVaultPdfs(files, query, this.panel.ownerDocument.defaultView, signal);
-      const emit = group("Other PDFs");
+      const emit = group(current ? "Other PDFs" : "Vault PDFs");
       for (const file of ordered) {
         if (signal.aborted || count >= SEARCH_LIMIT) break;
         let source: PdfSearchSource | undefined;
@@ -207,8 +295,8 @@ export class PdfSearchPanel {
       }
     }
     if (signal.aborted) return;
-    const summary = count === 0 ? (!this.scope.checked && !report.hasText && !report.failed
-      ? "This PDF has no searchable text" : "No matches") : `${count}${count === SEARCH_LIMIT ? "+" : ""} ${count === 1 ? "match" : "matches"}`;
+    const summary = count === 0 ? (!searchVault && !currentHasText && !failedFiles
+      ? "No searchable text on visible pages" : "No matches. Try a different word or phrase.") : `${count}${count === SEARCH_LIMIT ? "+" : ""} ${count === 1 ? "match" : "matches"}`;
     this.status.textContent = failedFiles ? `${summary}. Some PDF pages could not be read.` : summary;
   }
 

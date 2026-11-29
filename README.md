@@ -177,9 +177,9 @@ Ink Notes does not send notes, diagnostics or usage data to a server, and requir
 
 ## Find and select PDF text
 
-In an Ink Notes PDF tab, press **Ctrl+F** or **Cmd+F**, or tap **Find in PDF** in the toolbar. The current PDF's matches appear first. Choose a result to jump to its source page and highlight the matched text. Use the arrow keys and Enter to choose a result, and Escape to close the search panel.
+In an Ink Notes PDF tab, press **Ctrl+F** or **Cmd+F**, or tap **Find in PDF** in the toolbar. The current PDF's matches appear first. Choosing a result closes the panel, jumps to its source page and highlights the text. Use the arrow keys and Enter to choose a result. Tap the search button again, tap outside, or press Escape to dismiss the panel.
 
-Enable **Include vault PDFs** to search other PDFs, including unopened files. Ink Notes can use the [Omnisearch public API](https://github.com/scambier/obsidian-omnisearch/blob/master/Doc%20Omnisearch/Public%20API%20%26%20URL%20Scheme.md) to prioritize indexed PDFs and uses the PDF text layer to verify and highlight each match. This also works with Omnisearch disabled. Image-only pages need a searchable text layer from OCR.
+Enable **Include vault PDFs** to search other PDFs, including unopened files. From an `.ink` notebook, **Search PDFs** opens vault-wide PDF text search. Ink Notes can use the [Omnisearch public API](https://github.com/scambier/obsidian-omnisearch/blob/master/Doc%20Omnisearch/Public%20API%20%26%20URL%20Scheme.md) to prioritize indexed PDFs and uses the PDF text layer to verify and highlight each match. This also works with Omnisearch disabled. Image-only pages need a searchable text layer from OCR.
 
 In PDF **Reading mode**, hold a finger or the primary mouse button on a word. Drag to extend the selection, then choose **Copy** or **Search PDF**. Short drags continue to pan or turn pages. In Ink notebooks, 100% fits the entire page in the pane. Zoom in when you need a larger writing area.
 
