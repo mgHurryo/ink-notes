@@ -2,7 +2,8 @@ import { expect, test } from "@playwright/test";
 
 for (const editor of ["notebook", "pdf"] as const) {
   test(`${editor}: dragging the rail keeps the mounted page stable until release`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: 1100, height: 800 });
+    // Use a width-limited notebook so widening the rail must change paper size.
+    await page.setViewportSize({ width: 1100, height: editor === "notebook" ? 1600 : 800 });
     await page.goto("/");
     await expect.poll(() => page.locator("html").getAttribute("data-ink-ready")).toBe("true");
     if (editor === "pdf") await page.evaluate(() => (window as any).__inkNotesPreview.openPdf());

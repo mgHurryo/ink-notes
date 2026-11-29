@@ -36,13 +36,13 @@ for (const mode of ["ink", "pdf"]) for (const axis of ["horizontal", "vertical"]
   await page.setViewportSize({ width: 820, height: 900 }); await page.goto("/");
   await expect.poll(() => page.locator("html").getAttribute("data-ink-ready")).toBe("true");
   if (mode === "pdf") await page.evaluate(() => (window as any).__inkNotesPreview.openPdf());
-  await page.evaluate(() => {
+  await page.evaluate(({ mode, axis }) => {
     const v = (window as any).__inkNotesPreview.view;
-    v.desktopZoom(1 / v.zoom);
+    v.desktopZoom((mode === "ink" && axis === "vertical" ? 1.25 : 1) / v.zoom);
     v.finishDesktopZoom?.(); v.finishPinchRender?.(); v.inputScroller().scrollTop = 0;
     const p = v.currentPage(), ids = p.strokes.map((s: any) => s.id);
     p.strokes = []; p.deletedStrokeIds.push(...ids); v.queueStrokePatch(p, [], ids); v.drawStrokes([]);
-  });
+  }, { mode, axis });
   await page.getByRole("button", { name: "Add sticky note", exact: true }).tap();
   const card = page.locator(".ink-sticky-note");
   await card.getByRole("button", { name: "Fold", exact: true }).tap();

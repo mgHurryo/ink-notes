@@ -175,6 +175,14 @@ Apple Pencil squeeze and double-tap are not standard Web signals, so this MVP do
 
 Ink Notes does not send notes, diagnostics or usage data to a server, and requires no account or payment. It does not make network requests or read files outside your vault. Notebook files live in `Ink Notes/`; PDF handwriting sidecars live in `A_pdfinkwrittern/`. Cross-device sync is provided by your chosen vault sync service, not by Ink Notes. Diagnostics exports are local and may contain handwriting records; review them before sharing.
 
+## Find and select PDF text
+
+In an Ink Notes PDF tab, press **Ctrl+F** or **Cmd+F**, or tap **Find in PDF** in the toolbar. The current PDF's matches appear first. Choose a result to jump to its source page and highlight the matched text. Use the arrow keys and Enter to choose a result, and Escape to close the search panel.
+
+Enable **Include vault PDFs** to search other PDFs, including unopened files. Ink Notes can use the [Omnisearch public API](https://github.com/scambier/obsidian-omnisearch/blob/master/Doc%20Omnisearch/Public%20API%20%26%20URL%20Scheme.md) to prioritize indexed PDFs and uses the PDF text layer to verify and highlight each match. This also works with Omnisearch disabled. Image-only pages need a searchable text layer from OCR.
+
+In PDF **Reading mode**, hold a finger or the primary mouse button on a word. Drag to extend the selection, then choose **Copy** or **Search PDF**. Short drags continue to pan or turn pages. In Ink notebooks, 100% fits the entire page in the pane. Zoom in when you need a larger writing area.
+
 ## PDF plugin compatibility
 
 Ink Notes keeps its handwriting in a separate view and sidecar; it never replaces the source PDF. In compatibility mode, native PDF extensions (including PDF++, Jot, PDF Writer, translators, readers and annotation tools in the audited list) retain their normal viewer automatically. Ink Notes first honors the user's handwriting preference for ordinary opens. PDF navigation/search/selection state is forwarded to the native viewer. Handwriting remains available through **Open current PDF with handwriting** and the PDF file context menu, and **Return current PDF tab to the built-in viewer** saves ink before handing the tab back.

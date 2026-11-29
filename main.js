@@ -22028,7 +22028,7 @@ __export(main_exports, {
   default: () => InkNotesPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian15 = require("obsidian");
+var import_obsidian17 = require("obsidian");
 
 // src/notebook-modal.ts
 var import_obsidian2 = require("obsidian");
@@ -29451,17 +29451,21 @@ var InkWritingView = class extends import_obsidian7.FileView {
     const gesture = this.touchGesture;
     if (!gesture || gesture.axis !== "x") return;
     if (Array.from(event.touches).some((touch) => touch.identifier === gesture.ids[0])) return;
-    const width = this.inputScroller().clientWidth;
     const travel = gesture.dragX;
     const releaseTime = typeof event.timeStamp === "number" ? event.timeStamp : gesture.lastT;
     const fling = releaseTime - gesture.lastT < 100 && gesture.velocity * travel > 0 && Math.abs(gesture.velocity) > 0.35 && Math.abs(travel) > 24;
-    const crossed = Math.abs(travel) > width * 0.35;
+    const crossed = Math.abs(travel) > this.pageSwipeThreshold();
     const delta = this.activePointerId !== null ? 0 : fling || crossed ? travel > 0 ? -1 : 1 : 0;
     if (this.flipSettling) {
       if (delta !== 0) this.queuePageSwipeDelta(delta);
     } else {
       this.swipeSettle(delta, travel);
     }
+  }
+  pageSwipeThreshold() {
+    const viewportWidth = this.inputScroller().clientWidth;
+    const pageWidth = this.inputRect().width;
+    return Math.min(viewportWidth, pageWidth > 0 ? pageWidth : viewportWidth) * 0.35;
   }
   /** Cancels an in-flight page-flip drag (spring back, no flip). */
   cancelPageFlip() {
@@ -30054,8 +30058,7 @@ var InkWritingView = class extends import_obsidian7.FileView {
     (_a = this.inputScroller()) == null ? void 0 : _a.classList.remove("ink-panning");
     if ((pan == null ? void 0 : pan.mode) === "swipe") {
       const travel = pan.x - pan.startX;
-      const threshold = this.inputScroller().clientWidth * 0.35;
-      const delta = commit && this.activePointerId === null && Math.abs(travel) >= threshold ? travel > 0 ? -1 : 1 : 0;
+      const delta = commit && this.activePointerId === null && Math.abs(travel) >= this.pageSwipeThreshold() ? travel > 0 ? -1 : 1 : 0;
       if (delta !== 0 && !this.queuePageSwipeDelta(delta)) this.swipeSettle(delta, travel);
       else if (delta === 0 && !this.flipSettling) this.swipeSettle(0, travel);
     }
@@ -32765,6 +32768,11 @@ var RAIL_MIN_WIDTH = 150;
 var RAIL_MAX_WIDTH = 420;
 var RAIL_WIDTH_STORAGE_KEY = "ink-page-rail-width";
 var LEGACY_RAIL_WIDTH_KEYS = ["ink-notes-page-rail-width", "ink-pdf-page-rail-width"];
+function isolateRailTouchGestures(rail) {
+  for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+    rail.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
+  }
+}
 function storedRailWidth() {
   try {
     for (const key of [RAIL_WIDTH_STORAGE_KEY, ...LEGACY_RAIL_WIDTH_KEYS]) {
@@ -34580,6 +34588,7 @@ var InkView = class extends InkWritingView {
     this.notebook = createNotebook();
     this.pageIndex = 0;
     this.pageBaseWidth = 1;
+    this.pageRuleWidth = 1;
     this.pageBaseHeight = 1;
     this.syncing = false;
     this.saveRequested = false;
@@ -34634,7 +34643,13 @@ var InkView = class extends InkWritingView {
     this.root.empty();
     this.root.addClass("ink-notes-view");
     this.root.addClass("ink-rail-hidden");
-    this.root.setAttribute("aria-label", "Ink Notes");
+    this.root.removeAttribute("aria-label");
+    this.root.setAttribute("role", "region");
+    this.root.setAttribute("aria-labelledby", this.root.createSpan({
+      cls: "ink-notebook-name",
+      text: "Ink Notes",
+      attr: { id: newId("ink-notebook-region") }
+    }).id);
     this.root.createDiv({ cls: "ink-toolbar", attr: { role: "toolbar", "aria-label": "Ink tools" } });
     this.root.createSpan({ cls: "ink-page-status", attr: { "aria-live": "polite" } });
     this.renderToolbar();
@@ -34922,6 +34937,7 @@ var InkView = class extends InkWritingView {
   renderCanvas() {
     const workspace = this.root.createDiv({ cls: "ink-workspace" });
     const rail = workspace.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "Notebook pages" } });
+    isolateRailTouchGestures(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     applyStoredRailWidth(rail);
@@ -35305,7 +35321,7 @@ var InkView = class extends InkWritingView {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
-      const scale = width / Math.max(1, this.pageBaseWidth);
+      const scale = width / this.pageRuleWidth;
       const paper = (_b = canvas.closest(".ink-page-thumb")) == null ? void 0 : _b.querySelector(".ink-page-thumb-paper");
       if (paper) paper.style.setProperty("--ink-page-scale", String(scale));
       let paintPass = 0;
@@ -35702,7 +35718,7 @@ var InkView = class extends InkWritingView {
       this.pageScroller.clientWidth,
       this.pageScroller.clientHeight
     );
-    stage.style.setProperty("--ink-page-scale", String(previewZoom));
+    stage.style.setProperty("--ink-page-scale", String(width / this.pageRuleWidth));
     this.swipeStage = stage;
     if (insert) {
       this.showPageInsertPreview(stage, side);
@@ -36494,19 +36510,25 @@ page: ${this.currentPage().id}
    *  control points. Skipped while the popover has no layout (it is built
    *  display:none and drawn when opened). */
   layoutPage() {
-    var _a;
+    var _a, _b;
     const style = getComputedStyle(this.pageScroller);
     const paddingLeft = parseFloat(style.paddingLeft) || 0;
     const paddingRight = parseFloat(style.paddingRight) || 0;
     const availableWidth = Math.max(1, this.pageScroller.clientWidth - paddingLeft - paddingRight);
-    const width = Math.min(STROKE_WIDTH_REFERENCE, availableWidth);
+    const availableHeight = this.pageScroller.clientHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
+    const aspect = this.notebook.pageHeight / this.notebook.pageWidth;
+    const ruleWidth = Math.min(STROKE_WIDTH_REFERENCE, availableWidth);
+    const input = (_a = this.pageScroller.ownerDocument) == null ? void 0 : _a.activeElement;
+    const inlineEditing = (input == null ? void 0 : input.matches(".ink-sticky-inline-input")) && this.pageScroller.contains(input);
+    const width = inlineEditing && ruleWidth === this.pageRuleWidth && this.pageBaseWidth > 1 ? this.pageBaseWidth : Math.min(ruleWidth, availableHeight > 0 ? availableHeight / aspect : ruleWidth);
+    this.pageRuleWidth = ruleWidth;
     const horizontalGutter = Math.max(0, (availableWidth - width) / 2);
-    const height = width * this.notebook.pageHeight / this.notebook.pageWidth;
+    const height = width * aspect;
     this.pageBaseWidth = width;
     this.pageBaseHeight = height;
     const displayWidth = width * this.zoom;
     const displayHeight = height * this.zoom;
-    const renderZoom = (_a = this.pinchRenderZoom) != null ? _a : this.zoom;
+    const renderZoom = (_b = this.pinchRenderZoom) != null ? _b : this.zoom;
     const left = horizontalGutter + "px";
     const pageWidth = width * renderZoom + "px";
     const pageHeight = height * renderZoom + "px";
@@ -36514,7 +36536,7 @@ page: ${this.currentPage().id}
     if (this.pageElement.style.width !== pageWidth) this.pageElement.style.width = pageWidth;
     if (this.pageElement.style.height !== pageHeight) this.pageElement.style.height = pageHeight;
     if (typeof this.pageElement.style.setProperty === "function") {
-      const pageScale = String(renderZoom);
+      const pageScale = String(width * renderZoom / ruleWidth);
       if (typeof this.pageElement.style.getPropertyValue !== "function" || this.pageElement.style.getPropertyValue("--ink-page-scale") !== pageScale) {
         this.pageElement.style.setProperty("--ink-page-scale", pageScale);
       }
@@ -36877,7 +36899,7 @@ function renderError(el, error) {
 }
 
 // src/pdf-view.ts
-var import_obsidian13 = require("obsidian");
+var import_obsidian15 = require("obsidian");
 
 // src/worker-protocol.ts
 function cloneStrokeValue(stroke) {
@@ -37555,6 +37577,558 @@ var PdfTabTakeover = class {
   }
 };
 
+// src/pdf-search.ts
+var import_obsidian13 = require("obsidian");
+var SEARCH_LIMIT = 150;
+var SEARCH_DELAY_MS = 200;
+async function scanPdfText(source, path, query, signal, emit) {
+  let hasText = false, failed = false;
+  for (let sourceIndex = 0; !signal.aborted && sourceIndex < source.pageCount; sourceIndex++) {
+    let page;
+    try {
+      page = await source.readPage(sourceIndex);
+    } catch (e) {
+      failed = true;
+      continue;
+    }
+    if (signal.aborted) break;
+    if (!(page == null ? void 0 : page.text.trim())) continue;
+    hasText = true;
+    for (const range of page.find(query)) {
+      if (!emit({ path, sourceIndex, range, excerpt: page.excerpt(range) })) return { failed, hasText };
+    }
+  }
+  return { failed, hasText };
+}
+async function prioritizeVaultPdfs(files, query, host, signal) {
+  const api = host == null ? void 0 : host.omnisearch;
+  if (typeof (api == null ? void 0 : api.search) !== "function" || signal.aborted) return files;
+  let timeout;
+  let stop;
+  try {
+    const deadline = new Promise((resolve) => {
+      stop = () => resolve(null);
+      timeout = setTimeout(stop, 700);
+      signal.addEventListener("abort", stop, { once: true });
+    });
+    const results = await Promise.race([api.search(query), deadline]);
+    if (!Array.isArray(results)) return files;
+    const remaining = new Map(files.map((file) => [file.path, file]));
+    const prioritized = [];
+    for (const result of results) {
+      if (typeof (result == null ? void 0 : result.path) !== "string") continue;
+      const file = remaining.get(result.path);
+      if (!file) continue;
+      prioritized.push(file);
+      remaining.delete(file.path);
+    }
+    return prioritized.concat(Array.from(remaining.values()));
+  } catch (e) {
+    return files;
+  } finally {
+    clearTimeout(timeout);
+    if (stop) signal.removeEventListener("abort", stop);
+  }
+}
+var PdfSearchPanel = class {
+  constructor(parent, context) {
+    this.context = context;
+    this.panel = parent.createDiv({ cls: "ink-pdf-search", attr: { role: "search", "aria-label": "PDF text search", hidden: "" } });
+    const fields = this.panel.createDiv({ cls: "ink-pdf-search-fields" });
+    this.input = fields.createEl("input", { attr: { type: "search", placeholder: "Find in PDF", "aria-label": "Find in PDF" } });
+    const label = fields.createEl("label");
+    this.scope = label.createEl("input", { attr: { type: "checkbox" } });
+    label.createSpan({ text: "Include vault PDFs" });
+    fields.createEl("button", { text: "Close", attr: { type: "button", "aria-label": "Close PDF search" } }).addEventListener("click", () => this.close(true));
+    this.status = this.panel.createDiv({ cls: "ink-pdf-search-status", attr: { role: "status" } });
+    this.results = this.panel.createDiv({ cls: "ink-pdf-search-results" });
+    this.input.addEventListener("input", (event) => {
+      if (!event.isComposing) this.schedule();
+    });
+    this.input.addEventListener("compositionend", () => this.schedule());
+    this.scope.addEventListener("change", () => this.schedule(0));
+    this.panel.addEventListener("keydown", (event) => this.onKeyDown(event));
+    for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+      this.panel.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
+    }
+  }
+  open(query, fromOtherFile = false) {
+    const wasHidden = this.panel.hidden;
+    this.panel.hidden = false;
+    this.context.onVisibility(true);
+    if (query !== void 0) this.input.value = query.replace(/\s+/g, " ");
+    if (fromOtherFile) this.scope.checked = false;
+    this.input.focus();
+    this.input.select();
+    if (wasHidden || query !== void 0) this.schedule(0, !fromOtherFile);
+  }
+  close(focus = false) {
+    const wasOpen = !this.panel.hidden;
+    this.cancel();
+    this.panel.hidden = true;
+    this.results.replaceChildren();
+    this.status.textContent = "";
+    this.context.onVisibility(false);
+    this.context.clearHighlight();
+    if (focus && wasOpen) this.context.restoreFocus();
+  }
+  refresh() {
+    if (!this.panel.hidden) this.schedule(0);
+  }
+  cancel() {
+    var _a;
+    clearTimeout(this.timer);
+    (_a = this.request) == null ? void 0 : _a.abort();
+    this.request = void 0;
+  }
+  schedule(delay = SEARCH_DELAY_MS, clearHighlight = true) {
+    this.cancel();
+    this.results.replaceChildren();
+    this.status.textContent = "";
+    if (clearHighlight) this.context.clearHighlight();
+    const query = this.input.value.trim();
+    if (!query) return;
+    const request = this.request = new AbortController();
+    this.timer = setTimeout(() => {
+      void this.search(query, request.signal).catch(() => {
+        if (!request.signal.aborted) this.status.textContent = "Could not search PDFs";
+      });
+    }, delay);
+  }
+  async search(query, signal) {
+    const current = this.context.current();
+    if (!current) {
+      this.status.textContent = "Waiting for PDF to load";
+      return;
+    }
+    let count = 0, failedFiles = 0;
+    const group = (label) => {
+      let list;
+      return (result) => {
+        if (signal.aborted || count >= SEARCH_LIMIT) return false;
+        if (!list) {
+          const section = this.results.createEl("section");
+          section.createEl("h3", { text: label });
+          list = section.createEl("ul");
+        }
+        count++;
+        const title = result.path === current.path ? `Page ${result.sourceIndex + 1}` : `${result.path} \xB7 Page ${result.sourceIndex + 1}`;
+        const button3 = list.createEl("li").createEl("button", { attr: { type: "button" } });
+        button3.createEl("strong", { text: title });
+        const excerpt = button3.createSpan();
+        excerpt.append(result.excerpt.before);
+        excerpt.createEl("mark", { text: result.excerpt.match });
+        excerpt.append(result.excerpt.after);
+        button3.addEventListener("click", () => {
+          void this.context.reveal(result, query).catch(() => new import_obsidian13.Notice("Could not open this PDF search result"));
+        });
+        return count < SEARCH_LIMIT;
+      };
+    };
+    this.status.textContent = "Searching current PDF\u2026";
+    const report = await scanPdfText(current.source, current.path, query, signal, group("Current PDF"));
+    failedFiles += Number(report.failed);
+    if (signal.aborted) return;
+    if (this.scope.checked && count < SEARCH_LIMIT) {
+      this.status.textContent = "Searching vault PDFs\u2026";
+      const files = this.context.vault.getFiles().filter((file) => file.extension.toLowerCase() === "pdf" && file.path !== current.path);
+      const ordered = await prioritizeVaultPdfs(files, query, this.panel.ownerDocument.defaultView, signal);
+      const emit = group("Other PDFs");
+      for (const file of ordered) {
+        if (signal.aborted || count >= SEARCH_LIMIT) break;
+        let source;
+        try {
+          source = await this.context.openSource(file, signal);
+          const result = await scanPdfText(source, file.path, query, signal, emit);
+          failedFiles += Number(result.failed);
+        } catch (e) {
+          failedFiles++;
+        } finally {
+          if (source == null ? void 0 : source.close) await source.close().catch(() => void 0);
+        }
+      }
+    }
+    if (signal.aborted) return;
+    const summary = count === 0 ? !this.scope.checked && !report.hasText && !report.failed ? "This PDF has no searchable text" : "No matches" : `${count}${count === SEARCH_LIMIT ? "+" : ""} ${count === 1 ? "match" : "matches"}`;
+    this.status.textContent = failedFiles ? `${summary}. Some PDF pages could not be read.` : summary;
+  }
+  onKeyDown(event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.close(true);
+      return;
+    }
+    if (event.isComposing) return;
+    const buttons = Array.from(this.results.querySelectorAll("button"));
+    const index = buttons.indexOf(event.target);
+    if (event.target === this.input && event.key === "Enter" && buttons[0]) {
+      event.preventDefault();
+      buttons[0].click();
+    } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && (event.target === this.input || index >= 0)) {
+      const next = index + (event.key === "ArrowDown" ? 1 : -1);
+      if (buttons[next]) {
+        event.preventDefault();
+        buttons[next].focus();
+      } else if (index === 0 && next < 0) {
+        event.preventDefault();
+        this.input.focus();
+      }
+    }
+  }
+};
+
+// src/pdf-text.ts
+function normalizeText(value) {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ");
+}
+var PdfTextPage = class {
+  constructor(content, viewport) {
+    this.viewport = viewport;
+    this.runs = [];
+    const parts = [];
+    let offset = 0;
+    for (const item of content.items) {
+      if (!("str" in item)) continue;
+      if (item.str) {
+        const run = this.textRun(item, content.styles[item.fontName], offset);
+        if (run) this.runs.push(run);
+        parts.push(item.str);
+        offset += item.str.length;
+      }
+      if (item.hasEOL) {
+        parts.push("\n");
+        offset++;
+      }
+    }
+    this.text = parts.join("");
+  }
+  *find(query) {
+    var _a;
+    const needle = normalizeText(query).trim();
+    if (!needle) return;
+    const { text, starts, ends } = (_a = this.index) != null ? _a : this.index = this.buildIndex();
+    let from = 0;
+    for (let index = text.indexOf(needle, from); index !== -1; index = text.indexOf(needle, from)) {
+      const span = { start: starts[index], end: ends[index + needle.length - 1] };
+      yield span;
+      from = index + needle.length;
+      while (from < starts.length && starts[from] < span.end) from++;
+    }
+  }
+  excerpt({ start, end }) {
+    const before = this.text.slice(Math.max(0, start - 36), start).replace(/\s+/g, " ");
+    const after = this.text.slice(end, end + 52).replace(/\s+/g, " ");
+    return {
+      before: start > 36 ? `\u2026${before}` : before.trimStart(),
+      match: this.text.slice(start, end).replace(/\s+/g, " "),
+      after: end + 52 < this.text.length ? `${after}\u2026` : after.trimEnd()
+    };
+  }
+  wordAt(index) {
+    var _a, _b, _c, _d, _e;
+    const Segmenter = Intl.Segmenter;
+    if (!this.words && Segmenter) this.words = new Segmenter(void 0, { granularity: "word" }).segment(this.text);
+    const segment = (_a = this.words) == null ? void 0 : _a.containing(index);
+    if (segment) return { start: segment.index, end: segment.index + segment.segment.length };
+    const left = (_c = (_b = this.text.slice(0, index).match(/[^\s]+$/)) == null ? void 0 : _b[0].length) != null ? _c : 0;
+    const right = (_e = (_d = this.text.slice(index).match(/^[^\s]+/)) == null ? void 0 : _d[0].length) != null ? _e : 1;
+    return { start: index - left, end: index + right };
+  }
+  polygons(range, measure) {
+    const polygons = [];
+    for (const run of this.runs) {
+      if (run.end <= range.start || run.start >= range.end) continue;
+      const first = this.fraction(run, Math.max(run.start, range.start), measure);
+      const last = this.fraction(run, Math.min(run.end, range.end), measure);
+      const start = (run.rtl ? 1 - last : first) * run.advance;
+      const end = (run.rtl ? 1 - first : last) * run.advance;
+      const point = (along, up) => ({
+        x: run.origin.x + run.along.x * along + run.along.y * up,
+        y: run.origin.y + run.along.y * along - run.along.x * up
+      });
+      polygons.push([
+        point(start, run.ascent),
+        point(end, run.ascent),
+        point(end, run.ascent - run.height),
+        point(start, run.ascent - run.height)
+      ]);
+    }
+    return polygons;
+  }
+  hit(point, measure, maxDistance = Infinity) {
+    let nearest;
+    for (const run2 of this.runs) {
+      const dx = point.x - run2.origin.x, dy = point.y - run2.origin.y;
+      const along2 = dx * run2.along.x + dy * run2.along.y;
+      const up = dx * run2.along.y - dy * run2.along.x;
+      const distance3 = Math.hypot(
+        Math.max(0, -along2, along2 - run2.advance),
+        Math.max(0, up - run2.ascent, run2.ascent - run2.height - up)
+      );
+      if (distance3 <= maxDistance && (!nearest || distance3 < nearest.distance)) nearest = { run: run2, along: along2, distance: distance3 };
+    }
+    if (!nearest) return void 0;
+    const { run, along } = nearest;
+    const fraction = run.rtl ? 1 - along / run.advance : along / run.advance;
+    let index = run.start;
+    for (const letter of this.text.slice(run.start, run.end)) {
+      if (this.fraction(run, index + letter.length, measure) > fraction || index + letter.length === run.end) return index;
+      index += letter.length;
+    }
+    return run.start;
+  }
+  fraction(run, index, measure) {
+    if (index <= run.start) return 0;
+    if (index >= run.end) return 1;
+    const total = measure(this.text.slice(run.start, run.end), run.font);
+    return total > 0 ? Math.min(1, measure(this.text.slice(run.start, index), run.font) / total) : (index - run.start) / (run.end - run.start);
+  }
+  textRun(item, style, start) {
+    var _a, _b;
+    const view = this.viewport.transform;
+    if (!view) return void 0;
+    const [a, b, c, d, x, y] = item.transform;
+    const [va, vb, vc, vd, vx, vy] = view;
+    const origin = { x: va * x + vc * y + vx, y: vb * x + vd * y + vy };
+    const rotation = Math.atan2(vb * a + vd * b, va * a + vc * b) + ((style == null ? void 0 : style.vertical) ? Math.PI / 2 : 0);
+    const along = { x: Math.cos(rotation), y: Math.sin(rotation) };
+    const height = Math.hypot(va * c + vc * d, vb * c + vd * d);
+    const advance = ((style == null ? void 0 : style.vertical) ? item.height : item.width) * Math.hypot(va, vb);
+    if (!Number.isFinite(height * advance + origin.x + origin.y) || height <= 0 || advance <= 0) return void 0;
+    const ascent = height * ((_a = style == null ? void 0 : style.ascent) != null ? _a : (style == null ? void 0 : style.descent) !== void 0 ? 1 + style.descent : 0.8);
+    return {
+      start,
+      end: start + item.str.length,
+      origin,
+      along,
+      advance,
+      height,
+      ascent,
+      font: (_b = style == null ? void 0 : style.fontFamily) != null ? _b : "sans-serif",
+      rtl: item.dir === "rtl"
+    };
+  }
+  buildIndex() {
+    let text = "", offset = 0;
+    const starts = [], ends = [];
+    for (const unit of this.text.matchAll(/\s+|[^\s]\p{M}*/gu)) {
+      const value = normalizeText(unit[0]);
+      text += value;
+      for (let index = 0; index < value.length; index++) {
+        starts.push(offset);
+        ends.push(offset + unit[0].length);
+      }
+      offset += unit[0].length;
+    }
+    return { text, starts, ends };
+  }
+};
+
+// src/pdf-text-layer.ts
+var import_obsidian14 = require("obsidian");
+var SVG = "http://www.w3.org/2000/svg";
+var HOLD_MS = 420;
+var HOLD_SLOP = 8;
+var PdfTextLayer = class {
+  constructor(wrap, scroller, body, interaction) {
+    this.wrap = wrap;
+    this.scroller = scroller;
+    this.body = body;
+    this.interaction = interaction;
+    this.scope = new AbortController();
+    this.page = null;
+    this.onDown = (event) => {
+      const target = event.target;
+      if (!target || this.actions.contains(target)) return;
+      this.clearSelection();
+      if (!this.page || !this.wrap.contains(target) || !this.interaction.canSelect() || !event.isPrimary || event.button !== 0 || event.pointerType !== "mouse" && event.pointerType !== "touch" || target.closest("button, a, input, textarea, [contenteditable], .ink-sticky-note")) return;
+      const index = this.hit(event.clientX, event.clientY, event.pointerType === "touch" ? HOLD_SLOP : 2);
+      if (index === void 0) return;
+      const hold = {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        index,
+        timer: setTimeout(() => this.startSelection(hold), HOLD_MS)
+      };
+      this.hold = hold;
+    };
+    this.onMove = (event) => {
+      const hold = this.hold;
+      if (!hold || hold.id !== event.pointerId) return;
+      if (!hold.anchor) {
+        if (Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > HOLD_SLOP) this.stopHold();
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const index = this.hit(event.clientX, event.clientY);
+      if (!this.page || index === void 0) return;
+      const word = this.page.wordAt(index);
+      this.selection = { start: Math.min(hold.anchor.start, word.start), end: Math.max(hold.anchor.end, word.end) };
+      this.paint(this.selected, this.selection);
+    };
+    this.onUp = (event) => {
+      const hold = this.hold;
+      if (!hold || hold.id !== event.pointerId) return;
+      this.stopHold();
+      if (!hold.anchor) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const body = this.body.getBoundingClientRect();
+      this.actions.hidden = false;
+      const left = Math.max(4, Math.min(event.clientX - body.left - this.actions.offsetWidth / 2, body.width - this.actions.offsetWidth - 4));
+      const above = event.clientY - body.top - this.actions.offsetHeight - 12;
+      this.actions.style.left = `${left}px`;
+      this.actions.style.top = `${above >= 4 ? above : Math.max(4, Math.min(event.clientY - body.top + 12, body.height - this.actions.offsetHeight - 4))}px`;
+    };
+    this.onCancel = (event) => {
+      var _a;
+      if (((_a = this.hold) == null ? void 0 : _a.id) === event.pointerId) this.clearSelection();
+    };
+    var _a;
+    const doc = wrap.ownerDocument;
+    const measurement = doc.createElement("canvas").getContext("2d");
+    this.measure = (text, font) => {
+      if (!measurement) return text.length;
+      const value = `16px ${font}`;
+      if (measurement.font !== value) measurement.font = value;
+      return measurement.measureText(text).width;
+    };
+    this.overlay = doc.createElementNS(SVG, "svg");
+    this.overlay.classList.add("ink-pdf-text-overlay");
+    this.overlay.setAttribute("aria-hidden", "true");
+    wrap.append(this.overlay);
+    this.found = this.overlay.appendChild(doc.createElementNS(SVG, "g"));
+    this.found.classList.add("ink-pdf-text-match");
+    this.selected = this.overlay.appendChild(doc.createElementNS(SVG, "g"));
+    this.selected.classList.add("ink-pdf-text-selected");
+    this.actions = body.createDiv({ cls: "ink-pdf-text-actions", attr: { role: "group", "aria-label": "PDF text selection", hidden: "" } });
+    this.actions.createEl("button", { text: "Copy", attr: { type: "button" } }).addEventListener("click", () => this.copy());
+    this.actions.createEl("button", { text: "Search PDF", attr: { type: "button" } }).addEventListener("click", () => {
+      const text = this.selectedText();
+      this.clearSelection();
+      if (text) interaction.search(text);
+    });
+    const signal = this.scope.signal;
+    const capture = { capture: true, signal };
+    doc.addEventListener("pointerdown", this.onDown, capture);
+    doc.addEventListener("pointermove", this.onMove, capture);
+    doc.addEventListener("pointerup", this.onUp, capture);
+    doc.addEventListener("pointercancel", this.onCancel, capture);
+    (_a = doc.defaultView) == null ? void 0 : _a.addEventListener("blur", () => this.clearSelection(), { signal });
+    scroller.addEventListener("touchmove", (event) => {
+      var _a2;
+      if (!((_a2 = this.hold) == null ? void 0 : _a2.anchor) || event.touches.length !== 1) return;
+      event.stopImmediatePropagation();
+      if (event.cancelable) event.preventDefault();
+    }, { ...capture, passive: false });
+    scroller.addEventListener("contextmenu", (event) => {
+      if (this.hold && this.interaction.canSelect()) event.preventDefault();
+    }, capture);
+    scroller.addEventListener("scroll", () => this.clearSelection(), { signal, passive: true });
+    body.addEventListener("keydown", (event) => {
+      if (this.actions.hidden) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "c") this.copy();
+      else if (event.key === "Escape") this.clearSelection();
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    }, { signal });
+    for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+      this.actions.addEventListener(type, (event) => event.stopPropagation(), { signal, passive: true });
+    }
+  }
+  setPage(source, match) {
+    const oldMatch = this.match;
+    this.match = match;
+    if (source === this.source) {
+      if (oldMatch !== match) this.paint(this.found, match);
+      return;
+    }
+    this.clearSelection();
+    this.source = source;
+    this.page = null;
+    this.paint(this.found);
+    if (source) void source.then((page) => {
+      if (this.source !== source || !page) return;
+      this.page = page;
+      this.overlay.setAttribute("viewBox", `0 0 ${page.viewport.width} ${page.viewport.height}`);
+      this.paint(this.found, this.match);
+    }).catch(() => void 0);
+  }
+  async revealMatch() {
+    const source = this.source, match = this.match;
+    await source;
+    if (source !== this.source || match !== this.match || !this.found.childElementCount) return;
+    const area = this.scroller.getBoundingClientRect();
+    const hit = this.found.getBoundingClientRect();
+    if (hit.top < area.top || hit.bottom > area.bottom) this.scroller.scrollTop += hit.top - area.top - area.height / 3;
+    if (hit.left < area.left || hit.right > area.right) this.scroller.scrollLeft += hit.left - area.left - area.width / 3;
+  }
+  clearSelection() {
+    this.stopHold();
+    if (!this.selection) return;
+    this.selection = void 0;
+    this.actions.hidden = true;
+    this.paint(this.selected);
+  }
+  dispose() {
+    this.setPage(void 0);
+    this.clearSelection();
+    this.scope.abort();
+  }
+  paint(group, range) {
+    group.replaceChildren();
+    if (!range || !this.page) return;
+    const fragment = group.ownerDocument.createDocumentFragment();
+    for (const points of this.page.polygons(range, this.measure)) {
+      const polygon = group.ownerDocument.createElementNS(SVG, "polygon");
+      polygon.setAttribute("points", points.map(({ x, y }) => `${x},${y}`).join(" "));
+      fragment.append(polygon);
+    }
+    group.append(fragment);
+  }
+  hit(x, y, slop) {
+    const page = this.page, bounds = this.overlay.getBoundingClientRect();
+    if (!page || !bounds.width || !bounds.height) return void 0;
+    const scaleX = page.viewport.width / bounds.width, scaleY = page.viewport.height / bounds.height;
+    const point = { x: (x - bounds.left) * scaleX, y: (y - bounds.top) * scaleY };
+    return page.hit(point, this.measure, slop === void 0 ? void 0 : slop * Math.max(scaleX, scaleY));
+  }
+  startSelection(hold) {
+    if (this.hold !== hold || !this.page || !this.interaction.canSelect()) return;
+    const word = this.page.wordAt(hold.index);
+    if (!this.page.text.slice(word.start, word.end).trim()) return;
+    hold.anchor = this.selection = word;
+    this.interaction.cancelNavigation();
+    this.paint(this.selected, word);
+  }
+  stopHold() {
+    if (this.hold) clearTimeout(this.hold.timer);
+    this.hold = void 0;
+  }
+  selectedText() {
+    const range = this.selection;
+    return range && this.page ? this.page.text.slice(range.start, range.end).trim() : "";
+  }
+  copy() {
+    var _a;
+    const text = this.selectedText();
+    if (!text) return;
+    const clipboard = (_a = this.wrap.ownerDocument.defaultView) == null ? void 0 : _a.navigator.clipboard;
+    if (!clipboard) {
+      new import_obsidian14.Notice("Clipboard is unavailable");
+      return;
+    }
+    void clipboard.writeText(text).then(() => {
+      this.clearSelection();
+      new import_obsidian14.Notice("Copied PDF text");
+    }).catch(() => new import_obsidian14.Notice("Could not copy PDF text"));
+  }
+};
+
 // src/pdf-view.ts
 var VIEW_TYPE_PDF_INK = "ink-notes-pdf-view";
 var SAVE_CONFLICT_RETRIES2 = 3;
@@ -37584,7 +38158,7 @@ function sourcePageGeometry(page) {
   };
 }
 var EMPTY_NOTEBOOK = createNotebook();
-var PdfInkView = class extends InkWritingView {
+var PdfInkView = class _PdfInkView extends InkWritingView {
   constructor(leaf) {
     super(leaf);
     this.root = null;
@@ -37594,6 +38168,9 @@ var PdfInkView = class extends InkWritingView {
     this.inkHost = null;
     this.statusEl = null;
     this.toolbarButtons = /* @__PURE__ */ new Map();
+    this.textPages = /* @__PURE__ */ new Map();
+    this.searchNavigation = 0;
+    this.pdfNavigationReady = false;
     this.pdfjs = null;
     this.pdfDoc = null;
     this.pdfRenderTask = null;
@@ -37654,13 +38231,19 @@ var PdfInkView = class extends InkWritingView {
     this.swipeLayer = null;
     /** Last drag offset; settle animations continue from it. */
     this.swipeDragOffset = 0;
-    this.scope = new import_obsidian13.Scope(this.app.scope);
+    this.scope = new import_obsidian15.Scope(this.app.scope);
+    this.scope.register(["Mod"], "f", () => {
+      if (!this.searchPanel || this.nativeMenuOpen()) return;
+      this.openPdfSearch();
+      return false;
+    });
   }
   /** Wired by the plugin right after construction. */
   configure(deps) {
     this.store = deps.store;
     this.workers = deps.workers;
     this.takeover = deps.takeover;
+    this.openSearchFile = deps.openSearchFile;
     if (deps.toolState) this.useSharedToolState(deps.toolState);
   }
   getDisplayText() {
@@ -37675,6 +38258,25 @@ var PdfInkView = class extends InkWritingView {
     root.addClass("ink-pdf-view", "ink-pdf-editing", "ink-rail-hidden");
     this.root = root;
     this.renderToolbar(root);
+    this.searchPanel = new PdfSearchPanel(root, {
+      vault: this.app.vault,
+      current: () => this.file && this.pdfDoc && this.pdfNavigationReady ? { path: this.file.path, source: this.pdfSearchSource(this.pdfDoc) } : null,
+      openSource: (file, signal) => this.openPdfSearchSource(file, signal),
+      reveal: (result, query) => this.revealPdfSearchResult(result, query),
+      clearHighlight: () => {
+        this.searchNavigation++;
+        this.searchHighlight = void 0;
+        this.syncPdfTextLayer();
+      },
+      onVisibility: (visible) => {
+        var _a;
+        return (_a = this.toolbarButtons.get("search")) == null ? void 0 : _a.setAttribute("aria-expanded", String(visible));
+      },
+      restoreFocus: () => {
+        var _a;
+        return (_a = this.toolbarButtons.get("search")) == null ? void 0 : _a.focus({ preventScroll: true });
+      }
+    });
     root.toggleClass("ink-pdf-editing", !this.readingMode);
     this.statusEl = root.createDiv({ cls: "ink-pdf-status" });
     const body = root.createDiv({ cls: "ink-pdf-body" });
@@ -37686,6 +38288,15 @@ var PdfInkView = class extends InkWritingView {
     this.pageWrap = scroller.createDiv({ cls: "ink-pdf-page-wrap" });
     this.pdfCanvas = this.pageWrap.createEl("canvas", { cls: "ink-pdf-canvas" });
     this.buildInkHost();
+    this.textLayer = new PdfTextLayer(this.pageWrap, scroller, body, {
+      canSelect: () => this.readingMode && !this.flipSettling && !this.nativeMenuOpen(),
+      cancelNavigation: () => {
+        this.endDesktopPan();
+        this.cancelPageFlip();
+        this.touchGesture = null;
+      },
+      search: (text) => this.openPdfSearch(text)
+    });
     this.registerDesktopInput();
     this.viewReady = true;
     this.registerDomEvent(scroller, "scroll", () => this.onViewportMotion(), { passive: true });
@@ -37734,7 +38345,11 @@ var PdfInkView = class extends InkWritingView {
     }, RAIL_TRANSITION_MS2 + 30);
   }
   async onClose() {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
+    this.resetPdfSearch();
+    this.searchPanel = void 0;
+    (_a = this.textLayer) == null ? void 0 : _a.dispose();
+    this.textLayer = void 0;
     this.disposeZoomHud();
     this.closePageOptionsMenu();
     this.closeTagPopover();
@@ -37749,8 +38364,8 @@ var PdfInkView = class extends InkWritingView {
     if (outcome.status === "failed" && this.sidecar && this.sidecarFile) {
       outcome = await this.saveConflictCopy(this.sidecarRaw, outcome.message);
     }
-    if (outcome.status === "failed") new import_obsidian13.Notice(`Ink Notes could not save this PDF's latest notes: ${outcome.message}`);
-    if (outcome.status === "conflict") new import_obsidian13.Notice(`Ink Notes kept a conflict copy: ${outcome.message}`);
+    if (outcome.status === "failed") new import_obsidian15.Notice(`Ink Notes could not save this PDF's latest notes: ${outcome.message}`);
+    if (outcome.status === "conflict") new import_obsidian15.Notice(`Ink Notes kept a conflict copy: ${outcome.message}`);
     this.pendingMergedSidecar = null;
     this.loadGeneration += 1;
     this.prewarmToken += 1;
@@ -37772,16 +38387,16 @@ var PdfInkView = class extends InkWritingView {
     if (this.renderFrame !== null) window.cancelAnimationFrame(this.renderFrame);
     if (this.zoomTimer !== void 0) window.clearTimeout(this.zoomTimer);
     this.finishDesktopZoom(false);
-    (_a = this.tiles) == null ? void 0 : _a.dispose();
+    (_b = this.tiles) == null ? void 0 : _b.dispose();
     this.tiles = null;
-    (_b = this.workerSession) == null ? void 0 : _b.dispose();
+    (_c = this.workerSession) == null ? void 0 : _c.dispose();
     this.workerSession = null;
-    void ((_c = this.pdfDoc) == null ? void 0 : _c.destroy().catch(() => void 0));
+    void ((_d = this.pdfDoc) == null ? void 0 : _d.destroy().catch(() => void 0));
     this.pdfDoc = null;
     this.root = null;
   }
   async onLoadFile(file) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d;
     const sourceMtime = (_a = file.stat) == null ? void 0 : _a.mtime;
     const generation = ++this.loadGeneration;
     this.resetViewState();
@@ -37805,7 +38420,7 @@ var PdfInkView = class extends InkWritingView {
     if (generation !== this.loadGeneration) return;
     let pdfjs;
     try {
-      pdfjs = await (0, import_obsidian13.loadPdfJs)();
+      pdfjs = await (0, import_obsidian15.loadPdfJs)();
     } catch (error) {
       if (generation !== this.loadGeneration) return;
       this.setStatus(`Could not load the PDF renderer: ${messageOf(error)}`, true);
@@ -37847,10 +38462,14 @@ var PdfInkView = class extends InkWritingView {
     this.layoutPage();
     this.renderAll(false);
     await this.renderPdfPage();
-    if (generation === this.loadGeneration && ((_c = file.stat) == null ? void 0 : _c.mtime) !== sourceMtime) await this.checkSourcePdfRevision();
+    if (generation !== this.loadGeneration) return;
+    this.pdfNavigationReady = true;
+    (_c = this.searchPanel) == null ? void 0 : _c.refresh();
+    if (((_d = file.stat) == null ? void 0 : _d.mtime) !== sourceMtime) await this.checkSourcePdfRevision();
   }
   async onUnloadFile(_file) {
     var _a;
+    this.resetPdfSearch();
     this.disposeStickyNotes();
     this.finishPointerInput(false);
     this.clearSelection();
@@ -37861,7 +38480,7 @@ var PdfInkView = class extends InkWritingView {
       if (outcome.status === "failed" && this.sidecar && this.sidecarFile) {
         outcome = await this.saveConflictCopy(this.sidecarRaw, outcome.message);
       }
-      if (outcome.status === "conflict") new import_obsidian13.Notice(`Ink Notes kept a conflict copy: ${outcome.message}`);
+      if (outcome.status === "conflict") new import_obsidian15.Notice(`Ink Notes kept a conflict copy: ${outcome.message}`);
     } catch (error) {
       outcome = { status: "failed", message: messageOf(error) };
     } finally {
@@ -37982,7 +38601,7 @@ var PdfInkView = class extends InkWritingView {
     this.finishPointerInput(false);
     const outcome = await this.flushSaveNow();
     if (outcome.status === "failed") {
-      new import_obsidian13.Notice(`Save failed, staying in the handwriting view: ${outcome.message}`);
+      new import_obsidian15.Notice(`Save failed, staying in the handwriting view: ${outcome.message}`);
       return;
     }
     if (!this.file) return;
@@ -37995,7 +38614,7 @@ var PdfInkView = class extends InkWritingView {
       );
     } catch (error) {
       this.takeover.releaseLeaf(this.leaf);
-      new import_obsidian13.Notice(`Could not return to the PDF viewer: ${messageOf(error)}`);
+      new import_obsidian15.Notice(`Could not return to the PDF viewer: ${messageOf(error)}`);
     }
   }
   setEphemeralState(state) {
@@ -38109,7 +38728,7 @@ var PdfInkView = class extends InkWritingView {
     if (recorded === file.path || recorded.toLowerCase() !== file.path.toLowerCase()) return false;
     try {
       const twin = this.app.vault.getAbstractFileByPath(recorded);
-      return twin instanceof import_obsidian13.TFile && twin !== file;
+      return twin instanceof import_obsidian15.TFile && twin !== file;
     } catch (e) {
       return false;
     }
@@ -38155,11 +38774,11 @@ var PdfInkView = class extends InkWritingView {
           const migrated = this.store.sidecarFileFor(file.path, slotPath);
           if (migrated) await this.writeSidecar(migrated, serializeSidecar(sidecar), sidecar);
           this.attachSidecar(sidecar, serializeSidecar(sidecar), migrated != null ? migrated : recovered);
-          new import_obsidian13.Notice(`Restored handwriting notes from ${recovered.name}`);
+          new import_obsidian15.Notice(`Restored handwriting notes from ${recovered.name}`);
           return;
         }
       } catch (error) {
-        new import_obsidian13.Notice(`Recovered notes stayed at ${recovered.path}: ${messageOf(error)}`);
+        new import_obsidian15.Notice(`Recovered notes stayed at ${recovered.path}: ${messageOf(error)}`);
         this.attachSidecar(sidecar, serializeSidecar(sidecar), recovered);
         return;
       }
@@ -38206,7 +38825,7 @@ var PdfInkView = class extends InkWritingView {
         this.renderAll();
         void this.renderPdfPage();
       } catch (error) {
-        new import_obsidian13.Notice(`Could not restore the selected notes file: ${messageOf(error)}`);
+        new import_obsidian15.Notice(`Could not restore the selected notes file: ${messageOf(error)}`);
       }
     }).open();
   }
@@ -38260,7 +38879,7 @@ var PdfInkView = class extends InkWritingView {
   }
   // -------------------------------------------------------------- toolbar
   renderToolbar(root) {
-    var _a, _b, _c;
+    var _a, _b, _c, _d, _e;
     const toolbar = root.createDiv({ cls: "ink-pdf-toolbar" });
     const start = toolbar.createDiv({ cls: "ink-toolbar-start" });
     const pagesGroup = this.addToolbarSection(start, "Pages");
@@ -38280,6 +38899,9 @@ var PdfInkView = class extends InkWritingView {
     this.toolbarButtons.set("indicator", indicator);
     const docGroup = this.addToolbarSection(toolbar, "Document");
     this.buildReadingModeButton(docGroup);
+    this.addTrackedIconButton(docGroup, "search", "search", "Find in PDF", () => this.openPdfSearch());
+    (_b = this.toolbarButtons.get("search")) == null ? void 0 : _b.setAttribute("aria-expanded", "false");
+    (_c = this.toolbarButtons.get("search")) == null ? void 0 : _c.setAttribute("aria-keyshortcuts", "Control+F Meta+F");
     this.addTrackedIconButton(docGroup, "add-page", "plus", "Add page", (event) => {
       if (this.sidecar) this.openPageInsertMenu(
         event,
@@ -38290,8 +38912,8 @@ var PdfInkView = class extends InkWritingView {
     });
     this.addTrackedIconButton(docGroup, "export", "download", "Export PDF with handwriting", () => void this.exportHandwrittenCopy());
     this.addTrackedIconButton(docGroup, "pages", "more-horizontal", "Page options", (event) => this.openPageMenu(event));
-    (_b = this.toolbarButtons.get("add-page")) == null ? void 0 : _b.classList.add("ink-edit-only");
-    (_c = this.toolbarButtons.get("pages")) == null ? void 0 : _c.classList.add("ink-edit-only");
+    (_d = this.toolbarButtons.get("add-page")) == null ? void 0 : _d.classList.add("ink-edit-only");
+    (_e = this.toolbarButtons.get("pages")) == null ? void 0 : _e.classList.add("ink-edit-only");
     this.updateToolButtons();
     this.updateHistoryButtons();
     this.updatePageIndicator();
@@ -38326,6 +38948,7 @@ var PdfInkView = class extends InkWritingView {
    */
   buildPageRail(body) {
     const rail = body.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "PDF pages" } });
+    isolateRailTouchGestures(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     this.pageRail = rail;
@@ -38482,7 +39105,7 @@ var PdfInkView = class extends InkWritingView {
           cls: "ink-thumb-tag-button",
           attr: { role: "button", tabindex: "0", "aria-label": `Tag page ${index + 1}`, title: "Tag", "aria-haspopup": "dialog" }
         });
-        (0, import_obsidian13.setIcon)(tagButton, "tag");
+        (0, import_obsidian15.setIcon)(tagButton, "tag");
         tagButton.addEventListener("click", (event) => {
           event.stopPropagation();
           if (pageId) this.openThumbTagPopover(tagButton);
@@ -38565,7 +39188,7 @@ var PdfInkView = class extends InkWritingView {
     actions.empty();
     const add = (icon, label, callback, disabled = false) => {
       const button3 = actions.createEl("button", { cls: "ink-icon-button", attr: { type: "button", "aria-label": label } });
-      (0, import_obsidian13.setIcon)(button3, icon);
+      (0, import_obsidian15.setIcon)(button3, icon);
       button3.disabled = disabled;
       button3.addEventListener("click", callback);
     };
@@ -38901,14 +39524,14 @@ var PdfInkView = class extends InkWritingView {
   withPageUndo(change, label) {
     var _a, _b;
     if (!this.sidecar || this.editingLocked()) {
-      new import_obsidian13.Notice(`Ink Notes could not ${label}: this view is read-only`);
+      new import_obsidian15.Notice(`Ink Notes could not ${label}: this view is read-only`);
       return;
     }
     this.finishPointerInput(false);
     const before = JSON.stringify(this.sidecar);
     const beforePageId = (_a = this.sidecar.notePages[this.noteIndex]) == null ? void 0 : _a.id;
     if (!change()) {
-      new import_obsidian13.Notice(`Ink Notes could not ${label}: source PDF pages are permanent`);
+      new import_obsidian15.Notice(`Ink Notes could not ${label}: source PDF pages are permanent`);
       return;
     }
     const after = JSON.stringify(this.sidecar);
@@ -38936,7 +39559,7 @@ var PdfInkView = class extends InkWritingView {
       this.renderAll();
       void this.renderPdfPage();
     } catch (error) {
-      new import_obsidian13.Notice(`Ink Notes could not restore the previous page state: ${messageOf(error)}`);
+      new import_obsidian15.Notice(`Ink Notes could not restore the previous page state: ${messageOf(error)}`);
     }
   }
   markSidecarChanged() {
@@ -39032,6 +39655,127 @@ var PdfInkView = class extends InkWritingView {
     const source = this.sourcePages[this.noteIndex];
     return source && this.pdfDoc ? { ...source, id: `pdfp-${this.noteIndex}`, sourceIndex: this.noteIndex } : null;
   }
+  openPdfSearch(query) {
+    var _a, _b;
+    (_a = this.textLayer) == null ? void 0 : _a.clearSelection();
+    (_b = this.searchPanel) == null ? void 0 : _b.open(query);
+  }
+  /** The document proxy already loaded for the canvas also owns text extraction. */
+  pdfSearchSource(doc) {
+    return { pageCount: doc.numPages, readPage: (sourceIndex) => this.readPdfText(doc, sourceIndex) };
+  }
+  readPdfText(doc, sourceIndex) {
+    const extract = async () => {
+      var _a;
+      const page = await doc.getPage(sourceIndex + 1);
+      const content = await ((_a = page.getTextContent) == null ? void 0 : _a.call(page));
+      return content ? new PdfTextPage(content, page.getViewport({ scale: 1 })) : null;
+    };
+    if (doc !== this.pdfDoc) return extract();
+    const existing = this.textPages.get(sourceIndex);
+    if (existing) this.textPages.delete(sourceIndex);
+    const text = existing != null ? existing : extract().catch((error) => {
+      if (this.textPages.get(sourceIndex) === text) this.textPages.delete(sourceIndex);
+      throw error;
+    });
+    this.textPages.set(sourceIndex, text);
+    if (this.textPages.size > 32) {
+      const oldest = this.textPages.keys().next().value;
+      if (oldest !== void 0) this.textPages.delete(oldest);
+    }
+    return text;
+  }
+  async openPdfSearchSource(file, signal) {
+    var _a;
+    const open = this.app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK).map((leaf) => leaf.view).find((view) => view instanceof _PdfInkView && view.file === file && !!view.pdfDoc);
+    if (open == null ? void 0 : open.pdfDoc) return open.pdfSearchSource(open.pdfDoc);
+    const bytes = await this.app.vault.readBinary(file);
+    const library = (_a = this.pdfjs) != null ? _a : await (0, import_obsidian15.loadPdfJs)();
+    if (signal.aborted) throw new Error("PDF search cancelled");
+    const task = library.getDocument({ data: bytes });
+    let closing;
+    const close = () => {
+      var _a2, _b;
+      return closing != null ? closing : closing = (_b = (_a2 = task.destroy) == null ? void 0 : _a2.call(task)) != null ? _b : task.promise.then((doc) => doc.destroy());
+    };
+    const stop = () => {
+      void close().catch(() => void 0);
+    };
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      const doc = await task.promise;
+      return { ...this.pdfSearchSource(doc), close: () => {
+        signal.removeEventListener("abort", stop);
+        return close();
+      } };
+    } catch (error) {
+      signal.removeEventListener("abort", stop);
+      stop();
+      throw error;
+    }
+  }
+  async revealPdfSearchResult(result, query) {
+    var _a, _b;
+    if (result.path === ((_a = this.file) == null ? void 0 : _a.path)) {
+      await this.showPdfSearchResult(result, query);
+      return;
+    }
+    const file = this.app.vault.getAbstractFileByPath(result.path);
+    if (!(file instanceof import_obsidian15.TFile) || file.extension.toLowerCase() !== "pdf") throw new Error("PDF no longer exists");
+    const view = await ((_b = this.openSearchFile) == null ? void 0 : _b.call(this, file));
+    if (!view) throw new Error("Could not open PDF handwriting");
+    await view.showPdfSearchResult(result, query, true);
+  }
+  async showPdfSearchResult(result, query, openPanel = false) {
+    var _a, _b, _c, _d, _e;
+    const doc = this.pdfDoc;
+    if (!doc || ((_a = this.file) == null ? void 0 : _a.path) !== result.path) throw new Error("PDF is unavailable");
+    const request = ++this.searchNavigation;
+    const text = await this.readPdfText(doc, result.sourceIndex);
+    if (request !== this.searchNavigation || doc !== this.pdfDoc) return;
+    let verified = false;
+    for (const match of (_b = text == null ? void 0 : text.find(query)) != null ? _b : []) {
+      if (match.start > result.range.start) break;
+      if (match.start === result.range.start && match.end === result.range.end) {
+        verified = true;
+        break;
+      }
+    }
+    if (!verified) {
+      throw new Error("PDF text changed after searching");
+    }
+    const index = this.sidecar ? this.sidecar.notePages.findIndex((page) => page.sourceIndex === result.sourceIndex) : result.sourceIndex;
+    if (index < 0) throw new Error("PDF page is unavailable");
+    if (!this.sidecar && !this.sourcePages[index]) {
+      const page = await doc.getPage(result.sourceIndex + 1);
+      if (request !== this.searchNavigation || doc !== this.pdfDoc) return;
+      this.sourcePages[index] = sourcePageGeometry(page);
+    }
+    if (openPanel) (_c = this.searchPanel) == null ? void 0 : _c.open(query, true);
+    this.searchHighlight = result;
+    (_d = this.textLayer) == null ? void 0 : _d.clearSelection();
+    if (index !== this.noteIndex) await this.explicitNavigateToPageIndex(index);
+    this.syncPdfTextLayer();
+    await ((_e = this.textLayer) == null ? void 0 : _e.revealMatch());
+  }
+  syncPdfTextLayer() {
+    var _a;
+    if (!this.textLayer) return;
+    const sourceIndex = (_a = this.currentNotePage()) == null ? void 0 : _a.sourceIndex;
+    const hit = this.searchHighlight;
+    const match = hit && hit.sourceIndex === sourceIndex ? hit.range : void 0;
+    const source = (this.readingMode || match) && this.pdfDoc && sourceIndex !== void 0 ? this.readPdfText(this.pdfDoc, sourceIndex) : void 0;
+    this.textLayer.setPage(source, match);
+  }
+  resetPdfSearch() {
+    var _a, _b;
+    this.searchNavigation++;
+    this.pdfNavigationReady = false;
+    this.searchHighlight = void 0;
+    (_a = this.searchPanel) == null ? void 0 : _a.close();
+    this.textPages.clear();
+    (_b = this.textLayer) == null ? void 0 : _b.setPage(void 0);
+  }
   rotatedSize(page) {
     if (!page) return { width: 595.28, height: 841.89 };
     const rotated = page.rotation === 90 || page.rotation === 270;
@@ -39057,6 +39801,7 @@ var PdfInkView = class extends InkWritingView {
       width: `${this.pageBaseWidth * this.zoom}px`,
       height: `${this.pageBaseHeight * this.zoom}px`
     });
+    this.syncPdfTextLayer();
     this.canvasLogicalWidth = Math.max(1, Math.round(this.pageBaseWidth * 64) / 64);
     this.canvasLogicalHeight = Math.max(1, Math.round(this.pageBaseHeight * 64) / 64);
     (_b = this.tiles) == null ? void 0 : _b.setDisplayScale(this.zoom);
@@ -39214,10 +39959,12 @@ var PdfInkView = class extends InkWritingView {
     return this.readingMode || !this.canEdit();
   }
   onReadingModeChanged() {
-    var _a;
+    var _a, _b;
+    (_a = this.textLayer) == null ? void 0 : _a.clearSelection();
+    this.syncPdfTextLayer();
     this.destroySwipeStage();
     this.touchGesture = null;
-    (_a = this.root) == null ? void 0 : _a.toggleClass("ink-pdf-editing", !this.readingMode);
+    (_b = this.root) == null ? void 0 : _b.toggleClass("ink-pdf-editing", !this.readingMode);
     if (this.readingMode) {
       this.pageManagement = false;
       this.selectedPageIds.clear();
@@ -39688,7 +40435,7 @@ var PdfInkView = class extends InkWritingView {
       this.pageBaseHeight,
       tierDensity(rasterTier, window.devicePixelRatio || 1, this.zoom),
       1,
-      import_obsidian13.Platform.isIosApp ? void 0 : PDF_PAGE_RASTER_BUDGET
+      import_obsidian15.Platform.isIosApp ? void 0 : PDF_PAGE_RASTER_BUDGET
     );
     canvas.setCssStyles({ width: "100%", height: "100%" });
     if (!notePage || notePage.sourceIndex === void 0 || !this.pdfDoc) {
@@ -39786,6 +40533,7 @@ var PdfInkView = class extends InkWritingView {
   }
   resetViewState() {
     var _a;
+    this.resetPdfSearch();
     const previousPdfDoc = this.pdfDoc;
     this.finishDesktopZoom(false);
     this.prewarmToken += 1;
@@ -39937,7 +40685,7 @@ var PdfInkView = class extends InkWritingView {
       await this.app.vault.create(conflictPath, serializeSidecar(sidecar));
       this.sidecarRaw = diskRaw;
       this.dirty = this.editRevision !== revision;
-      new import_obsidian13.Notice(`Ink Notes kept your notes in ${conflictPath}`);
+      new import_obsidian15.Notice(`Ink Notes kept your notes in ${conflictPath}`);
       return { status: "conflict", message: reason };
     } catch (error) {
       return { status: "failed", message: `${reason}; writing the conflict copy failed: ${messageOf(error)}` };
@@ -39949,12 +40697,12 @@ var PdfInkView = class extends InkWritingView {
     if (!this.file || !this.sidecar) return;
     this.finishPointerInput(false);
     if (!sidecarHasInk(this.sidecar)) {
-      new import_obsidian13.Notice("This PDF has no handwriting to export yet");
+      new import_obsidian15.Notice("This PDF has no handwriting to export yet");
       return;
     }
     const outcome = await this.flushSaveNow();
     if (outcome.status === "failed") {
-      new import_obsidian13.Notice(`Export cancelled: could not save notes (${outcome.message})`);
+      new import_obsidian15.Notice(`Export cancelled: could not save notes (${outcome.message})`);
       return;
     }
     try {
@@ -39962,26 +40710,26 @@ var PdfInkView = class extends InkWritingView {
       const fingerprint = await this.store.computeFingerprint(bytes);
       if (fingerprint.sha256 !== this.sidecar.source.sha256 || fingerprint.byteLength !== this.sidecar.source.byteLength) {
         this.sourcePdfModified();
-        new import_obsidian13.Notice("Export cancelled: the source PDF changed. Your notes still belong to the previous revision.");
+        new import_obsidian15.Notice("Export cancelled: the source PDF changed. Your notes still belong to the previous revision.");
         return;
       }
       const output = await exportHandwrittenPdf(bytes, this.sidecar, this.file.basename, this.canvasLogicalWidth, (_a = this.imageLibrary) == null ? void 0 : _a.bytes, { app: this.app, source: this.file.path });
       const target = exportPathFor(this.file.path, (candidate) => this.app.vault.getAbstractFileByPath(candidate) !== null);
       await this.app.vault.createBinary(target, output.buffer.slice(output.byteOffset, output.byteOffset + output.byteLength));
-      new import_obsidian13.Notice(`Exported ${target}`);
+      new import_obsidian15.Notice(`Exported ${target}`);
     } catch (error) {
       if (error instanceof PdfExportError) {
-        new import_obsidian13.Notice(`Export failed: ${error.message}. Your notes are untouched.`);
+        new import_obsidian15.Notice(`Export failed: ${error.message}. Your notes are untouched.`);
         return;
       }
-      new import_obsidian13.Notice(`Export failed: ${messageOf(error)}`);
+      new import_obsidian15.Notice(`Export failed: ${messageOf(error)}`);
     }
   }
 };
 function messageOf(error) {
   return error instanceof Error ? error.message : String(error);
 }
-var RecoveryChoiceModal = class extends import_obsidian13.SuggestModal {
+var RecoveryChoiceModal = class extends import_obsidian15.SuggestModal {
   constructor(app, candidates, choose) {
     super(app);
     this.candidates = candidates;
@@ -40006,7 +40754,7 @@ var RecoveryChoiceModal = class extends import_obsidian13.SuggestModal {
 };
 
 // src/sticky-index.ts
-var import_obsidian14 = require("obsidian");
+var import_obsidian16 = require("obsidian");
 function filterStickyEntries(entries, query) {
   const words = query.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
   return entries.filter((entry) => {
@@ -40028,7 +40776,7 @@ async function collectStickyEntries(app, signal) {
       const sidecar = pdf ? normalizeSidecar(raw, { reuseCanonicalPoints: true }) : void 0;
       if (!sidecar && (raw.schema !== 2 || !Array.isArray(raw.pages))) throw new Error("Invalid notebook format");
       const notebook = (_b = sidecar == null ? void 0 : sidecar.notebook) != null ? _b : normalizeNotebook(raw, { reuseCanonicalPoints: true }), path = (_c = sidecar == null ? void 0 : sidecar.source.path) != null ? _c : file.path;
-      if (sidecar && !(app.vault.getAbstractFileByPath(path) instanceof import_obsidian14.TFile)) continue;
+      if (sidecar && !(app.vault.getAbstractFileByPath(path) instanceof import_obsidian16.TFile)) continue;
       for (const page of notebook.pages) for (const note of (_d = page.stickyNotes) != null ? _d : []) {
         const entry = { file: path, pageId: page.id, pageTitle: page.title, note: cloneSticky(note) };
         const key = `${path}\0${page.id}\0${note.id}`, previous = byId.get(key);
@@ -40040,7 +40788,7 @@ async function collectStickyEntries(app, signal) {
   }
   return { entries: [...byId.values()], errors };
 }
-var StickySearchModal = class extends import_obsidian14.Modal {
+var StickySearchModal = class extends import_obsidian16.Modal {
   constructor(app, openNote, live, handwriting) {
     super(app);
     this.openNote = openNote;
@@ -40062,7 +40810,7 @@ var StickySearchModal = class extends import_obsidian14.Modal {
       for (const entry of matches) {
         const button3 = list.createEl("button", { text: `${entry.note.title || "Sticky note"} \u2014 ${entry.file} / ${entry.pageTitle}`, attr: { type: "button" } });
         button3.onclick = () => {
-          void this.openNote(entry).then(() => this.close()).catch((error) => new import_obsidian14.Notice(`Could not locate sticky note: ${String(error)}`));
+          void this.openNote(entry).then(() => this.close()).catch((error) => new import_obsidian16.Notice(`Could not locate sticky note: ${String(error)}`));
         };
         list.createEl("p", { text: (stickyText(entry.note) || entry.note.keywords || "Handwriting (add keywords to find it)").slice(0, 180) });
       }
@@ -40075,7 +40823,7 @@ var StickySearchModal = class extends import_obsidian14.Modal {
       const live = this.live(), paths2 = new Set(live.files);
       this.entries = [...entries.filter((entry) => !paths2.has(entry.file)), ...live.entries];
       render();
-      if (errors.length) new import_obsidian14.Notice(`Sticky index skipped ${errors.length} unreadable files: ${errors.join("\n")}`, 8e3);
+      if (errors.length) new import_obsidian16.Notice(`Sticky index skipped ${errors.length} unreadable files: ${errors.join("\n")}`, 8e3);
       if (!this.handwriting) return;
       for (const entry of this.entries) {
         if (this.events.signal.aborted) break;
@@ -40097,7 +40845,7 @@ var StickySearchModal = class extends import_obsidian14.Modal {
           render();
         } catch (error) {
           if (!this.events.signal.aborted) {
-            new import_obsidian14.Notice(`Handwriting index unavailable: ${String(error)}`);
+            new import_obsidian16.Notice(`Handwriting index unavailable: ${String(error)}`);
             break;
           }
         } finally {
@@ -40109,7 +40857,7 @@ var StickySearchModal = class extends import_obsidian14.Modal {
     })().catch((error) => {
       if (!this.events.signal.aborted) {
         status.textContent = "Could not read sticky index";
-        new import_obsidian14.Notice(String(error));
+        new import_obsidian16.Notice(String(error));
       }
     });
   }
@@ -40123,7 +40871,7 @@ var StickySearchModal = class extends import_obsidian14.Modal {
 var DEFAULT_SETTINGS = {
   pdfOpenMode: "compatible"
 };
-var InkNotesPlugin = class extends import_obsidian15.Plugin {
+var InkNotesPlugin = class extends import_obsidian17.Plugin {
   constructor() {
     super(...arguments);
     /** Recently opened notebooks; persisted in the plugin data document so the
@@ -40163,7 +40911,7 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
   }
   async locateSticky(filePath, page, sticky, block) {
     const file = this.app.vault.getAbstractFileByPath(filePath);
-    if (!(file instanceof import_obsidian15.TFile) || !["pdf", INK_EXTENSION].includes(file.extension.toLowerCase())) throw new Error("Notebook or PDF not found");
+    if (!(file instanceof import_obsidian17.TFile) || !["pdf", INK_EXTENSION].includes(file.extension.toLowerCase())) throw new Error("Notebook or PDF not found");
     let leaf = [...this.app.workspace.getLeavesOfType(VIEW_TYPE_INK), ...this.app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK)].find((leaf2) => {
       var _a;
       return (leaf2.view instanceof InkView || leaf2.view instanceof PdfInkView) && ((_a = leaf2.view.file) == null ? void 0 : _a.path) === file.path;
@@ -40194,7 +40942,7 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
     };
     this.store = new NotebookStore(this.app);
     if (this.app.vault) this.imageLibrary = new ImageLibraryStore(this.app);
-    this.workers = new InkWorkerService((message) => new import_obsidian15.Notice(message));
+    this.workers = new InkWorkerService((message) => new import_obsidian17.Notice(message));
     void this.workers.warm().catch(() => void 0);
     this.register(() => this.workers.dispose());
     this.registerView(VIEW_TYPE_INK, (leaf) => this.createView(leaf));
@@ -40209,7 +40957,7 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
     this.registerObsidianProtocolHandler("ink-notes-sticky", (params) => {
       if (params.vault && params.vault !== this.app.vault.getName()) return;
       if (!params.file || !params.page || !params.sticky) {
-        new import_obsidian15.Notice("Sticky note link is incomplete");
+        new import_obsidian17.Notice("Sticky note link is incomplete");
         return;
       }
       this.runAsync(this.locateSticky(params.file, params.page, params.sticky, params.block), "locate sticky note");
@@ -40243,6 +40991,16 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
       }
     });
     this.addCommand({
+      id: "find-pdf-text",
+      name: "Find text in current PDF",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(PdfInkView);
+        if (!view) return false;
+        if (!checking) view.openPdfSearch();
+        return true;
+      }
+    });
+    this.addCommand({
       id: "export-pdf-handwriting",
       name: "Export current PDF with handwriting",
       checkCallback: (checking) => {
@@ -40266,11 +41024,11 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
     });
     this.registerMarkdownCodeBlockProcessor("ink", createInkEmbedProcessor(this.app, (file, pageId) => this.openFile(file, pageId), this.imageLibrary));
     this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
-      if (!(file instanceof import_obsidian15.TFile) || file.extension.toLowerCase() !== "pdf") return;
+      if (!(file instanceof import_obsidian17.TFile) || file.extension.toLowerCase() !== "pdf") return;
       menu.addItem((item) => item.setTitle("Open PDF with Ink Notes handwriting").setIcon("pen-line").onClick(() => this.runAsync(this.openPdfHandwriting(file), "open PDF handwriting")));
     }));
     this.registerEvent(this.app.workspace.on("file-open", (file) => {
-      if (file instanceof import_obsidian15.TFile && file.extension === INK_EXTENSION) this.rememberNotebook(file);
+      if (file instanceof import_obsidian17.TFile && file.extension === INK_EXTENSION) this.rememberNotebook(file);
     }));
     this.addSettingTab(new InkSettingTab(this.app, this));
     this.register(this.store.observe((file) => this.queueRefresh(file)));
@@ -40307,27 +41065,33 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
       }),
       isPdfFile: (path) => {
         const file = this.app.vault.getAbstractFileByPath(path);
-        return file instanceof import_obsidian15.TFile && file.extension.toLowerCase() === "pdf";
+        return file instanceof import_obsidian17.TFile && file.extension.toLowerCase() === "pdf";
       }
     }), VIEW_TYPE_PDF_INK);
     this.registerView(VIEW_TYPE_PDF_INK, (leaf) => {
       const view = new PdfInkView(leaf);
       if (this.imageLibrary) view.useImageLibrary(this.imageLibrary);
-      view.configure({ store: this.pdfStore, workers: this.workers, takeover: this.takeover, toolState: this.toolStateBinding });
+      view.configure({
+        store: this.pdfStore,
+        workers: this.workers,
+        takeover: this.takeover,
+        toolState: this.toolStateBinding,
+        openSearchFile: (file) => this.openPdfHandwriting(file, true)
+      });
       return view;
     });
     if (this.app.vault) {
       this.takeover.install();
       this.register(() => this.takeover.uninstall());
       this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
-        if (file instanceof import_obsidian15.TFile && file.extension === "pdf") {
+        if (file instanceof import_obsidian17.TFile && file.extension === "pdf") {
           void this.pdfStore.migrateForRename(file.path, oldPath).catch(() => {
           });
         }
       }));
       this.registerEvent(this.app.vault.on("modify", (file) => {
         var _a, _b;
-        if (!(file instanceof import_obsidian15.TFile)) return;
+        if (!(file instanceof import_obsidian17.TFile)) return;
         if (file.extension.toLowerCase() === "pdf") {
           for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK)) {
             if (leaf.view instanceof PdfInkView && ((_a = leaf.view.file) == null ? void 0 : _a.path) === file.path) void leaf.view.checkSourcePdfRevision();
@@ -40356,7 +41120,7 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
     this.toolState.eraserMode = stored.eraserMode;
     this.toolState.eraserSize = stored.eraserSize;
     return this.saveData({ pdfOpenMode: this.config.pdfOpenMode, toolState: stored, notebookHistory: this.history.list() }).catch((error) => {
-      new import_obsidian15.Notice(`Ink Notes could not save tool settings: ${error instanceof Error ? error.message : String(error)}`);
+      new import_obsidian17.Notice(`Ink Notes could not save tool settings: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
   /** Persists the plugin settings together with the latest tool settings. */
@@ -40376,9 +41140,17 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
     await this.persistSettings();
   }
   /** Open a PDF tab in the handwriting view on explicit request. */
-  async openPdfHandwriting(file) {
+  async openPdfHandwriting(file, reuse = false) {
+    if (reuse) {
+      const open = this.app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK).find((leaf2) => leaf2.view instanceof PdfInkView && leaf2.view.file === file);
+      if (open && open.view instanceof PdfInkView) {
+        await this.app.workspace.revealLeaf(open);
+        return open.view;
+      }
+    }
     const leaf = this.app.workspace.getLeaf("tab");
     await leaf.setViewState({ type: VIEW_TYPE_PDF_INK, state: { file: file.path } });
+    return leaf.view instanceof PdfInkView ? leaf.view : null;
   }
   async openNotebook() {
     const entries = discoverNotebooks(await this.store.list(), this.history.list());
@@ -40413,7 +41185,7 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
     this.history.record(file.path, file.basename);
     void this.persistSettings().catch((error) => {
       this.rememberedThisSession.delete(file.path);
-      new import_obsidian15.Notice(`Ink Notes could not save notebook history: ${error instanceof Error ? error.message : String(error)}`);
+      new import_obsidian17.Notice(`Ink Notes could not save notebook history: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
   /** Manual cleanup only: removes the given history entries (missing files)
@@ -40426,7 +41198,7 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
     await this.persistSettings();
   }
   runAsync(action, operation) {
-    void action.catch((error) => new import_obsidian15.Notice(`Ink Notes could not ${operation}: ${error instanceof Error ? error.message : String(error)}`));
+    void action.catch((error) => new import_obsidian17.Notice(`Ink Notes could not ${operation}: ${error instanceof Error ? error.message : String(error)}`));
   }
   queueRefresh(file) {
     const existing = this.refreshTimers.get(file.path);
@@ -40451,13 +41223,13 @@ var InkNotesPlugin = class extends import_obsidian15.Plugin {
         }
       } while (this.pendingRefresh.has(file.path));
     } catch (error) {
-      new import_obsidian15.Notice(`Ink Notes could not reload ${file.path}: ${error instanceof Error ? error.message : String(error)}`);
+      new import_obsidian17.Notice(`Ink Notes could not reload ${file.path}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       this.refreshing.delete(file.path);
     }
   }
 };
-var InkSettingTab = class extends import_obsidian15.PluginSettingTab {
+var InkSettingTab = class extends import_obsidian17.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -40465,18 +41237,18 @@ var InkSettingTab = class extends import_obsidian15.PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    new import_obsidian15.Setting(containerEl).setName("Input and gestures").setHeading();
-    new import_obsidian15.Setting(containerEl).setName("Use finger as pen").setDesc(
+    new import_obsidian17.Setting(containerEl).setName("Input and gestures").setHeading();
+    new import_obsidian17.Setting(containerEl).setName("Use finger as pen").setDesc(
       "Off: use a pen to write and fingers to select or move images and handwriting. On: one finger uses the current writing, eraser or selection tool; two fingers move and zoom the page. Use Pointer to move images while finger writing is on. Hold still for clipboard options."
     ).addToggle((toggle) => toggle.setValue(this.plugin.fingerAsPen).onChange(async (value) => {
       try {
         await this.plugin.setFingerAsPen(value);
       } catch (error) {
-        new import_obsidian15.Notice(`Ink Notes could not save input settings: ${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian17.Notice(`Ink Notes could not save input settings: ${error instanceof Error ? error.message : String(error)}`);
       }
     }));
-    new import_obsidian15.Setting(containerEl).setName("PDF handwriting").setHeading();
-    new import_obsidian15.Setting(containerEl).setName("Default PDF viewer").setDesc(
+    new import_obsidian17.Setting(containerEl).setName("PDF handwriting").setHeading();
+    new import_obsidian17.Setting(containerEl).setName("Default PDF viewer").setDesc(
       "PDF handwriting is stored in A_pdfinkwrittern/. Choose which viewer opens ordinary PDFs. Compatibility mode keeps the native viewer when PDF extensions are enabled. Ink Notes first opens handwriting even with PDF++ enabled; its native-view tools remain available after returning to the built-in viewer. Page, search and selection links always keep the native viewer. Reopen existing tabs to apply the choice."
     ).addDropdown((dropdown) => dropdown.addOption("native", "Native PDF viewer").addOption("compatible", "Compatibility mode").addOption("ink", "Ink Notes first").setValue(this.plugin.config.pdfOpenMode).onChange(async (value) => {
       if (value !== "native" && value !== "compatible" && value !== "ink") return;
@@ -40485,13 +41257,13 @@ var InkSettingTab = class extends import_obsidian15.PluginSettingTab {
       try {
         await this.plugin.persistSettings();
       } catch (error) {
-        new import_obsidian15.Notice(`Ink Notes could not save PDF settings: ${error instanceof Error ? error.message : String(error)}`);
+        new import_obsidian17.Notice(`Ink Notes could not save PDF settings: ${error instanceof Error ? error.message : String(error)}`);
       }
     }));
-    new import_obsidian15.Setting(containerEl).setName("Diagnostics").setHeading();
-    new import_obsidian15.Setting(containerEl).setName("Export diagnostics").setDesc("Export local per-stroke records from open notebooks. Review handwriting data before sharing.").addButton((button3) => button3.setButtonText("Export JSON").onClick(() => this.eachView((view) => view.exportDiagnosticsJson(false)))).addButton((button3) => button3.setButtonText("Copy JSON").onClick(() => this.eachView((view) => view.exportDiagnosticsJson(true))));
-    new import_obsidian15.Setting(containerEl).setName("Developer panel").setHeading();
-    new import_obsidian15.Setting(containerEl).setName("Live diagnostics").setDesc("Show sample rate and per-stroke records inside open notebooks.").addButton((button3) => button3.setButtonText("Toggle panel").onClick(() => this.eachView((view) => view.toggleDevPanel())));
+    new import_obsidian17.Setting(containerEl).setName("Diagnostics").setHeading();
+    new import_obsidian17.Setting(containerEl).setName("Export diagnostics").setDesc("Export local per-stroke records from open notebooks. Review handwriting data before sharing.").addButton((button3) => button3.setButtonText("Export JSON").onClick(() => this.eachView((view) => view.exportDiagnosticsJson(false)))).addButton((button3) => button3.setButtonText("Copy JSON").onClick(() => this.eachView((view) => view.exportDiagnosticsJson(true))));
+    new import_obsidian17.Setting(containerEl).setName("Developer panel").setHeading();
+    new import_obsidian17.Setting(containerEl).setName("Live diagnostics").setDesc("Show sample rate and per-stroke records inside open notebooks.").addButton((button3) => button3.setButtonText("Toggle panel").onClick(() => this.eachView((view) => view.toggleDevPanel())));
   }
   eachView(run) {
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_INK)) {

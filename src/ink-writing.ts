@@ -1189,12 +1189,11 @@ export abstract class InkWritingView extends FileView {
     const gesture = this.touchGesture;
     if (!gesture || gesture.axis !== "x") return;
     if (Array.from(event.touches).some((touch) => touch.identifier === gesture.ids[0])) return;
-    const width = this.inputScroller().clientWidth;
     const travel = gesture.dragX;
     const releaseTime = typeof event.timeStamp === "number" ? event.timeStamp : gesture.lastT;
     const fling = releaseTime - gesture.lastT < 100 && gesture.velocity * travel > 0
       && Math.abs(gesture.velocity) > 0.35 && Math.abs(travel) > 24;
-    const crossed = Math.abs(travel) > width * 0.35;
+    const crossed = Math.abs(travel) > this.pageSwipeThreshold();
     // A live pen stroke owns the input: lifting the dragging finger must
     // spring the page back, never navigate — a flip here would force-settle
     // the stroke onto the pre-flip page and the ink would vanish.
@@ -1207,6 +1206,13 @@ export abstract class InkWritingView extends FileView {
     } else {
       this.swipeSettle(delta, travel);
     }
+  }
+
+  private pageSwipeThreshold(): number {
+    const viewportWidth = this.inputScroller().clientWidth;
+    const pageWidth = this.inputRect().width;
+    // A portrait page can be much narrower than its pane at fit zoom.
+    return Math.min(viewportWidth, pageWidth > 0 ? pageWidth : viewportWidth) * 0.35;
   }
 
   /** Cancels an in-flight page-flip drag (spring back, no flip). */
@@ -1710,16 +1716,15 @@ export abstract class InkWritingView extends FileView {
     return true;
   }
 
-  private endDesktopPan(commit = false): void {
+  protected endDesktopPan(commit = false): void {
     const pan = this.desktopPan;
     this.desktopPan = null;
     this.inputScroller()?.classList.remove("ink-panning");
     if (pan?.mode === "swipe") {
       const travel = pan.x - pan.startX;
-      const threshold = this.inputScroller().clientWidth * 0.35;
       // Same live-stroke guard as settlePageFlip: a pan released while a pen
       // stroke is down must spring back, not navigate away mid-stroke.
-      const delta = commit && this.activePointerId === null && Math.abs(travel) >= threshold
+      const delta = commit && this.activePointerId === null && Math.abs(travel) >= this.pageSwipeThreshold()
         ? (travel > 0 ? -1 : 1) : 0;
       if (delta !== 0 && !this.queuePageSwipeDelta(delta)) this.swipeSettle(delta, travel);
       else if (delta === 0 && !this.flipSettling) this.swipeSettle(0, travel);

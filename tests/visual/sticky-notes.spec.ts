@@ -129,7 +129,9 @@ test("outside writing commits inline text first; panning and shrinking preserve 
   await card.getByRole("button", { name: "Type on sticky note", exact: true }).click();
   await card.getByRole("textbox", { name: "Sticky Markdown" }).fill("Words and handwritten diagrams share this board.");
   const r = (await board.boundingBox())!;
-  await draw(page, r.x - 60, r.y + 40, r.x - 30, r.y + 60);
+  const paper = (await page.locator(".ink-page-scroller .ink-page").boundingBox())!;
+  const margin = r.x - paper.x;
+  await draw(page, paper.x + margin / 3, r.y + 40, paper.x + margin * 2 / 3, r.y + 60);
   expect((await state(page)).stickyNotes[0].text).toContain("handwritten diagrams");
   expect((await state(page)).strokes).toHaveLength(1);
   await card.getByRole("button", { name: "Type on sticky note", exact: true }).click();

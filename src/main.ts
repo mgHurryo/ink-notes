@@ -137,6 +137,16 @@ export default class InkNotesPlugin extends Plugin {
       },
     });
     this.addCommand({
+      id: "find-pdf-text",
+      name: "Find text in current PDF",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(PdfInkView);
+        if (!view) return false;
+        if (!checking) view.openPdfSearch();
+        return true;
+      },
+    });
+    this.addCommand({
       id: "export-pdf-handwriting",
       name: "Export current PDF with handwriting",
       checkCallback: (checking) => {
@@ -213,7 +223,8 @@ export default class InkNotesPlugin extends Plugin {
     this.registerView(VIEW_TYPE_PDF_INK, (leaf) => {
       const view = new PdfInkView(leaf);
       if (this.imageLibrary) view.useImageLibrary(this.imageLibrary);
-      view.configure({ store: this.pdfStore, workers: this.workers, takeover: this.takeover, toolState: this.toolStateBinding });
+      view.configure({ store: this.pdfStore, workers: this.workers, takeover: this.takeover, toolState: this.toolStateBinding,
+        openSearchFile: (file) => this.openPdfHandwriting(file, true) });
       return view;
     });
     if (this.app.vault) {
@@ -283,9 +294,18 @@ export default class InkNotesPlugin extends Plugin {
   }
 
   /** Open a PDF tab in the handwriting view on explicit request. */
-  private async openPdfHandwriting(file: TFile): Promise<void> {
+  private async openPdfHandwriting(file: TFile, reuse = false): Promise<PdfInkView | null> {
+    if (reuse) {
+      const open = this.app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK)
+        .find((leaf) => leaf.view instanceof PdfInkView && leaf.view.file === file);
+      if (open && open.view instanceof PdfInkView) {
+        await this.app.workspace.revealLeaf(open);
+        return open.view;
+      }
+    }
     const leaf = this.app.workspace.getLeaf("tab");
     await leaf.setViewState({ type: VIEW_TYPE_PDF_INK, state: { file: file.path } });
+    return leaf.view instanceof PdfInkView ? leaf.view : null;
   }
 
   private async openNotebook(): Promise<void> {
