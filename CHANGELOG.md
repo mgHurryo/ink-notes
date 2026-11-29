@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5-beta.50 - 2026-11-29
+
+- Use Ctrl+F or Cmd+F in an Ink Notes PDF tab to search its text and jump to highlighted matches. Include vault PDFs to search unopened files. Omnisearch can prioritize indexed PDFs when available.
+- Hold and drag across PDF text in Reading mode with a finger or mouse, then choose Copy or Search PDF.
+- Fit portrait Ink notebooks at 100% zoom, remove the whole-page hover tooltip, tighten wide touch toolbars, and keep horizontal Pages gestures inside the preview rail.
+- Reduce the raster work and spread out the sharper redraw when rapidly turning PDF pages (#486).
+
+Physical iPad and installed Omnisearch validation remain pending. Scanned PDFs need an existing OCR text layer.
+
 ## 0.1.5-beta.49 - 2026-11-15
 
 - Keep Chrome trackpad flicks to one page turn (#481): Chrome marks neither phases nor momentum on wheel events, so the recognizer's 100ms silence timeout could split a fling tail (1100-2300px past the flip on the recorded Windows traces) into "fresh" gestures that re-armed the one-page lock mid-flick. A restart that resumes the same direction within 1200ms of a page-turning gesture is now classified as the same inertia until the stream re-accelerates past a quantization-safe floor; WebKit's native momentum re-arm path, mouse notches and both-axis contracts are unchanged. Locked by jank-injection replays of the recorded traces; Windows on-device flick validation pending.
