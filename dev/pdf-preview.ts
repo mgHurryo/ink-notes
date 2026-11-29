@@ -1,9 +1,10 @@
-import { TFile, type WorkspaceLeaf } from "obsidian";
+import { TFile, type App, type Vault, type WorkspaceLeaf } from "obsidian";
 import { PdfInkView, VIEW_TYPE_PDF_INK } from "../src/pdf-view";
 import { createSidecar } from "../src/pdf-sidecar";
 import { serializeSidecar, type PdfSidecarStore } from "../src/pdf-store";
 import { PdfTabTakeover } from "../src/pdf-takeover";
 import { InkWorkerService } from "../src/worker-service";
+import { readPdfPageText, type PdfSearchContext } from "../src/pdf-search";
 
 const pageGeometry = { width: 600, height: 800, rotation: 0 };
 const readingPages = ["A quiet first page.", "A second page has a copper needle and another needle."];
@@ -28,6 +29,14 @@ function samplePdf(lines: string[]) {
       },
     }),
   };
+}
+
+export function previewVaultPdfSearch(open: (file: TFile) => Promise<PdfInkView>): PdfSearchContext {
+  const file = Object.assign(new TFile(), { path: "Archive.pdf", basename: "Archive", extension: "pdf" });
+  const vault = { getFiles: () => [file], getAbstractFileByPath: (path: string) => path === file.path ? file : null } as unknown as Vault;
+  const doc = samplePdf(vaultPages);
+  return { vault, openSource: async () => ({ pageCount: doc.numPages, readPage: (index) => readPdfPageText(doc, index) }),
+    reveal: (result, query) => PdfInkView.revealWorkspacePdfMatch({ vault } as App, result, query, open) };
 }
 
 /** Exercise the PDF view with a blank page or PDF.js-shaped text and raster data. */

@@ -152,6 +152,10 @@
 
 :is(.ink-toolbar, .ink-pdf-toolbar) .ink-tool-button.is-active:hover { background: var(--ink-accent); }
 :is(.ink-toolbar, .ink-pdf-toolbar) .ink-icon-button[aria-pressed="true"] { border-color: var(--ink-border); background: var(--ink-hover); }
+:is(.ink-toolbar, .ink-pdf-toolbar) .ink-icon-button[aria-controls^="ink-pdf-search"][aria-expanded="true"] {
+  border-color: var(--ink-border);
+  background: var(--ink-hover);
+}
 
 .ink-tool-popover-host {
   position: absolute;
@@ -822,6 +826,7 @@
    line. Later DOM order paints it above the thumbnails. */
 .ink-rail-resizer {
   position: absolute;
+  z-index: 0;
   top: 0;
   bottom: 0;
   right: 0;
@@ -852,13 +857,15 @@
    finger (reported as "almost impossible to start the drag"). Coarse
    pointers get a wide grip while the visible 2px line stays the same. */
 @media (hover: none) and (pointer: coarse) {
-  .ink-rail-resizer { width: 36px; }
+  .ink-rail-resizer { width: 24px; }
 }
 
 /* Multi-column reflow: auto-fill keeps single-column at the default 176px
    rail and grows to 2 columns past ~260px, 3 past ~370px. Row gap reserves
    the room the title label needs below each thumb. */
 .ink-rail-thumbs {
+  position: relative;
+  z-index: 1;
   display: grid;
   flex: 1 1 auto;
   min-height: 0;
@@ -1137,7 +1144,7 @@
 .ink-page-thumb-number { position: absolute; z-index: 2; right: 7px; bottom: 5px; color: #555; font-size: 11px; font-variant-numeric: tabular-nums; }
 .ink-page-thumb-title { position: absolute; top: calc(100% + 10px); left: 0; width: 100%; overflow: hidden; color: var(--ink-muted); font-size: 11px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 
-.ink-page-status, .ink-notebook-name {
+.ink-page-status {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -1483,13 +1490,13 @@
 }
 
 @container ink-editor (661px <= width < 870px) {
-  .ink-pdf-toolbar {
+  :is(.ink-pdf-toolbar, .ink-toolbar-has-search) {
     grid-template-columns: 1fr auto;
     grid-template-rows: auto auto;
   }
-  .ink-pdf-toolbar > .ink-toolbar-start { grid-column: 1; grid-row: 1; }
-  .ink-pdf-toolbar > .ink-toolbar-section-document { grid-column: 2; grid-row: 1; }
-  .ink-pdf-toolbar > .ink-toolbar-section-draw { grid-column: 1 / -1; grid-row: 2; }
+  :is(.ink-pdf-toolbar, .ink-toolbar-has-search) > .ink-toolbar-start { grid-column: 1; grid-row: 1; }
+  :is(.ink-pdf-toolbar, .ink-toolbar-has-search) > .ink-toolbar-section-document { grid-column: 2; grid-row: 1; }
+  :is(.ink-pdf-toolbar, .ink-toolbar-has-search) > .ink-toolbar-section-draw { grid-column: 1 / -1; grid-row: 2; }
 }
 
 .ink-reading :is(.ink-toolbar, .ink-pdf-toolbar) {
@@ -1499,6 +1506,27 @@
 .ink-reading :is(.ink-toolbar, .ink-pdf-toolbar) > .ink-toolbar-section-document {
   grid-column: 2;
   grid-row: 1;
+}
+
+/* The host can report a fine pointer when an iPad has a trackpad attached. */
+:is(.ink-toolbar, .ink-pdf-toolbar).ink-ios-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: center;
+  height: auto;
+  gap: 4px 12px;
+}
+.ink-ios-toolbar > .ink-toolbar-section-draw { flex-shrink: 1; max-width: 100%; }
+.ink-ios-toolbar .ink-toolbar-section-controls { flex-wrap: wrap; justify-content: center; }
+.ink-ios-toolbar .ink-tool-button { flex: 0 0 44px; width: 44px; min-width: 44px; max-width: 44px; padding: 0; }
+
+@container ink-editor (max-width: 440px) {
+  :is(.ink-toolbar, .ink-pdf-toolbar).ink-ios-toolbar { gap: 4px; justify-content: space-between; }
+  .ink-ios-toolbar .ink-toolbar-section { margin: 0; padding: 0; border: 0; }
+  .ink-ios-toolbar .ink-toolbar-section-controls { gap: 0; }
+  .ink-ios-toolbar > .ink-toolbar-section-draw { order: 1; flex: 0 1 100%; justify-content: center; }
+  .ink-ios-toolbar > .ink-toolbar-section-draw .ink-toolbar-section-controls { max-width: 264px; }
 }
 
 .ink-pdf-toolbar-group {
@@ -1610,45 +1638,103 @@
 }
 
 .ink-pdf-search {
-  flex: 0 1 auto;
+  position: absolute;
+  z-index: 30;
+  inset-block-start: var(--ink-search-top, 64px);
+  inset-inline-end: 12px;
+  display: flex;
+  flex-direction: column;
+  width: min(420px, calc(100% - 24px));
   min-height: 0;
-  max-height: 45%;
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 8px 12px;
+  max-height: min(460px, calc(100% - var(--ink-search-top, 64px) - 12px));
+  overflow: hidden;
+  touch-action: pan-y;
   background: var(--ink-panel);
-  border-bottom: 1px solid var(--ink-border);
+  color: var(--ink-text);
+  font: 13px/1.4 var(--font-interface, system-ui, sans-serif);
+  border: 1px solid var(--ink-border);
+  border-radius: var(--ink-radius-md);
+  box-shadow: var(--ink-shadow-panel);
 }
 
 :is(.ink-pdf-search, .ink-pdf-text-actions)[hidden] { display: none; }
-.ink-pdf-search-fields { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
-.ink-pdf-search-fields input[type="search"] { flex: 1 1 10em; min-width: 0; min-height: 36px; }
-.ink-pdf-search-fields label { display: inline-flex; align-items: center; gap: 6px; }
-.ink-pdf-search-fields button, .ink-pdf-text-actions button { min-height: 36px; padding: 4px 10px; }
-.ink-pdf-search-status:not(:empty) { margin-block: 6px 2px; color: var(--ink-muted); }
-.ink-pdf-search-results { max-height: min(11rem, 25vh); overflow: auto; overscroll-behavior: contain; }
-.ink-pdf-search-results h3 { margin: 6px 0 2px; font-size: 1em; }
+.ink-pdf-search-fields { display: flex; align-items: center; gap: 4px; flex-shrink: 0; padding: 10px 8px 0 12px; }
+.ink-pdf-search-field {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 10px;
+  color: var(--ink-muted);
+  background: var(--ink-workspace);
+  border: 1px solid var(--ink-border);
+  border-radius: var(--ink-radius-sm);
+}
+.ink-pdf-search-field:focus-within { outline: 2px solid var(--ink-accent); outline-offset: -1px; }
+.ink-pdf-search-field svg { display: block; width: 16px; height: 16px; }
+.ink-pdf-search-field input[type="search"] {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0;
+  color: var(--ink-text);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  outline: 0;
+  font-size: 16px;
+  font-family: inherit;
+}
+.ink-pdf-search-field input[type="search"]::placeholder { color: var(--ink-muted); opacity: 1; }
+.ink-pdf-search-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  padding-inline: 12px;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+.ink-pdf-search-status:not(:empty) { padding-block: 8px; }
+.ink-pdf-search-scope { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; cursor: pointer; }
+.ink-pdf-search-scope input { margin: 0; }
+.ink-pdf-search-results { overflow: auto; overscroll-behavior: contain; touch-action: pan-y; padding: 0 8px 8px; }
+.ink-pdf-search-results:empty { padding-bottom: 4px; }
+.ink-pdf-search-results h3 { margin: 8px 4px 4px; color: var(--ink-muted); font-size: 12px; font-weight: 650; }
 .ink-pdf-search-results ul { margin: 0; padding: 0; list-style: none; }
 .ink-pdf-search-results button {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
   width: 100%;
-  min-height: 36px;
+  min-height: 44px;
   height: auto;
-  gap: 2px 10px;
-  padding: 6px 8px;
+  gap: 10px;
+  padding: 8px;
+  color: var(--ink-text);
+  background: transparent;
+  border: 0;
   text-align: start;
-  overflow-wrap: anywhere;
   border-radius: var(--ink-radius-sm);
 }
 .ink-pdf-search-results button:focus-visible { outline-offset: -2px; }
 .ink-pdf-search-results button:hover { background: var(--ink-hover); }
-.ink-pdf-search-results mark { color: inherit; background: rgb(255 184 0 / 32%); }
-@media (pointer: coarse) {
-  .ink-pdf-search-fields label, .ink-pdf-search-fields button, .ink-pdf-search-results button,
-  .ink-pdf-text-actions button { min-height: var(--ink-touch-target); }
+.ink-pdf-search-page {
+  padding: 3px 6px;
+  border: 1px solid var(--ink-border);
+  border-radius: 5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
+.ink-pdf-search-content { display: grid; min-width: 0; gap: 2px; overflow-wrap: anywhere; white-space: normal; }
+.ink-pdf-search-content strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ink-pdf-search-results mark { background: rgb(255 184 0 / 30%); color: inherit; border-radius: 2px; }
+.ink-pdf-text-actions button { min-height: 36px; padding: 4px 10px; }
 
 .ink-pdf-ink-host {
   position: absolute;

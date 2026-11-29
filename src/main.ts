@@ -138,11 +138,14 @@ export default class InkNotesPlugin extends Plugin {
     });
     this.addCommand({
       id: "find-pdf-text",
-      name: "Find text in current PDF",
+      name: "Find PDF text",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(PdfInkView);
-        if (!view) return false;
-        if (!checking) view.openPdfSearch();
+        const view = this.app.workspace.getActiveViewOfType(PdfInkView) ?? this.app.workspace.getActiveViewOfType(InkView);
+        const file = view ? null : this.app.workspace.getActiveFile();
+        if (!view && file?.extension.toLowerCase() !== "pdf") return false;
+        if (checking) return true;
+        if (view) view.openPdfSearch();
+        else if (file) this.runAsync(this.openPdfHandwriting(file, true).then((pdf) => pdf?.openPdfSearch()), "open PDF search");
         return true;
       },
     });
@@ -197,6 +200,12 @@ export default class InkNotesPlugin extends Plugin {
   private createView(leaf: WorkspaceLeaf): InkView {
     const view = new InkView(leaf, this.store, this.workers, this.toolStateBinding);
     if (this.imageLibrary) view.useImageLibrary(this.imageLibrary);
+    if (this.app.vault) view.configureVaultPdfSearch({
+      vault: this.app.vault,
+      openSource: (file, signal) => PdfInkView.openWorkspacePdfSource(this.app, file, signal),
+      reveal: (result, query) => PdfInkView.revealWorkspacePdfMatch(this.app, result, query,
+        (file) => this.openPdfHandwriting(file, true)),
+    });
     return view;
   }
 
