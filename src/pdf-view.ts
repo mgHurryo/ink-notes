@@ -27,8 +27,11 @@ import { PdfSidecarStore, serializeSidecar } from "./pdf-store";
 import { parseStoredJson } from "./storage-codec";
 import { PdfExportError, exportHandwrittenPdf, exportPathFor, sidecarHasInk } from "./pdf-export";
 import { PdfTabTakeover, hasNativeNavigation } from "./pdf-takeover";
+import { PdfSearchPanel, type PdfSearchResult, type PdfSearchSource } from "./pdf-search";
+import { PdfTextPage, type PdfJsTextContent, type PdfJsViewport } from "./pdf-text";
+import { PdfTextLayer } from "./pdf-text-layer";
 import { paintPageImages } from "./image-library";
-import { applyStoredRailWidth, mountRailResizer } from "./rail-resizer";
+import { applyStoredRailWidth, isolateRailTouchGestures, mountRailResizer } from "./rail-resizer";
 import {
   RailTagFilters,
   openTagPopover,
@@ -53,6 +56,9 @@ const SELECTION_OVERLAY_BUDGET = 4_000_000;
  *  side. iOS keeps the default - its WebKit canvas allocation past 16M is
  *  unverified, and zoom 1 there never hits 16M anyway. */
 const PDF_PAGE_RASTER_BUDGET = 64_000_000;
+/** The stationary PDF re-raster waits this far behind the tile refine so the
+ *  two heaviest settle jobs never land in the same instant. */
+const PDF_IDLE_RERASTER_DELAY_MS = 250;
 /** Keep page-tree metadata reads concurrent without retaining a burst of
  *  page proxies for large documents. */
 const SOURCE_PAGE_GEOMETRY_CONCURRENCY = 4;
@@ -80,8 +86,6 @@ const RAIL_REVEAL_DELAY_MS = 310;
 const RAIL_TRANSITION_MS = 280;
 export type SaveOutcome = { status: "saved" } | { status: "conflict"; message: string } | { status: "failed"; message: string };
 
-interface PdfJsViewport { width: number; height: number }
-
 interface PdfJsRenderTask {
   promise: Promise<void>;
   cancel(): void;
@@ -91,7 +95,7 @@ interface PdfJsPage {
   getViewport(options: { scale: number }): PdfJsViewport;
   render(options: { canvasContext: CanvasRenderingContext2D; viewport: PdfJsViewport }): PdfJsRenderTask;
   cleanup?(): void;
-  getTextContent?(): Promise<unknown>;
+  getTextContent?(): Promise<PdfJsTextContent>;
 }
 
 interface PdfJsDocument {
@@ -101,7 +105,7 @@ interface PdfJsDocument {
 }
 
 interface PdfJsLib {
-  getDocument(options: { data: ArrayBuffer }): { promise: Promise<PdfJsDocument> };
+  getDocument(options: { data: ArrayBuffer }): { promise: Promise<PdfJsDocument>; destroy?(): Promise<void> };
   RenderingCancelledException?: new (...args: unknown[]) => Error;
 }
 
@@ -140,6 +144,13 @@ export class PdfInkView extends InkWritingView {
   private inkHost: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
   private toolbarButtons = new Map<string, HTMLElement>();
+  private textLayer?: PdfTextLayer;
+  private searchPanel?: PdfSearchPanel;
+  private searchHighlight?: PdfSearchResult;
+  private readonly textPages = new Map<number, Promise<PdfTextPage | null>>();
+  private searchNavigation = 0;
+  private pdfNavigationReady = false;
+  private openSearchFile?: (file: TFile) => Promise<PdfInkView | null>;
 
   private pdfjs: PdfJsLib | null = null;
   private pdfDoc: PdfJsDocument | null = null;
@@ -148,6 +159,7 @@ export class PdfInkView extends InkWritingView {
   /** Adaptive tier the current/last page raster was rendered at; the
    *  stationary pass re-rasterizes only when this lags the idle tier. */
   private pdfRasterTier: RenderTier = "idle";
+  private pdfIdleRerasterTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
   private loadGeneration = 0;
   private resizeRenderTimer: number | undefined;
   /** Last scroller box seen by applyPaneResize, for its sub-3px hysteresis. */
@@ -217,13 +229,20 @@ export class PdfInkView extends InkWritingView {
   constructor(leaf: WorkspaceLeaf) {
     super(leaf);
     this.scope = new Scope(this.app.scope);
+    this.scope.register(["Mod"], "f", () => {
+      if (!this.searchPanel || this.nativeMenuOpen()) return;
+      this.openPdfSearch();
+      return false;
+    });
   }
 
   /** Wired by the plugin right after construction. */
-  configure(deps: { store: PdfSidecarStore; workers: InkWorkerService; takeover: PdfTabTakeover; toolState?: SharedToolState }): void {
+  configure(deps: { store: PdfSidecarStore; workers: InkWorkerService; takeover: PdfTabTakeover; toolState?: SharedToolState;
+    openSearchFile?: (file: TFile) => Promise<PdfInkView | null> }): void {
     this.store = deps.store;
     this.workers = deps.workers;
     this.takeover = deps.takeover;
+    this.openSearchFile = deps.openSearchFile;
     if (deps.toolState) this.useSharedToolState(deps.toolState);
   }
 
@@ -243,6 +262,20 @@ export class PdfInkView extends InkWritingView {
     root.addClass("ink-pdf-view", "ink-pdf-editing", "ink-rail-hidden");
     this.root = root;
     this.renderToolbar(root);
+    this.searchPanel = new PdfSearchPanel(root, {
+      vault: this.app.vault,
+      current: () => this.file && this.pdfDoc && this.pdfNavigationReady
+        ? { path: this.file.path, source: this.pdfSearchSource(this.pdfDoc) } : null,
+      openSource: (file, signal) => this.openPdfSearchSource(file, signal),
+      reveal: (result, query) => this.revealPdfSearchResult(result, query),
+      clearHighlight: () => {
+        this.searchNavigation++;
+        this.searchHighlight = undefined;
+        this.syncPdfTextLayer();
+      },
+      onVisibility: (visible) => this.toolbarButtons.get("search")?.setAttribute("aria-expanded", String(visible)),
+      restoreFocus: () => this.toolbarButtons.get("search")?.focus({ preventScroll: true }),
+    });
     root.toggleClass("ink-pdf-editing", !this.readingMode);
     this.statusEl = root.createDiv({ cls: "ink-pdf-status" });
     // The page rail rides left of the page scroller for the whole life of
@@ -256,6 +289,15 @@ export class PdfInkView extends InkWritingView {
     this.pageWrap = scroller.createDiv({ cls: "ink-pdf-page-wrap" });
     this.pdfCanvas = this.pageWrap.createEl("canvas", { cls: "ink-pdf-canvas" });
     this.buildInkHost();
+    this.textLayer = new PdfTextLayer(this.pageWrap, scroller, body, {
+      canSelect: () => this.readingMode && !this.flipSettling && !this.nativeMenuOpen(),
+      cancelNavigation: () => {
+        this.endDesktopPan();
+        this.cancelPageFlip();
+        this.touchGesture = null;
+      },
+      search: (text) => this.openPdfSearch(text),
+    });
     this.registerDesktopInput();
     this.viewReady = true;
     this.registerDomEvent(scroller, "scroll", () => this.onViewportMotion(), { passive: true });
@@ -315,11 +357,17 @@ export class PdfInkView extends InkWritingView {
   }
 
   async onClose(): Promise<void> {
+    this.resetPdfSearch();
+    this.searchPanel = undefined;
+    this.textLayer?.dispose();
+    this.textLayer = undefined;
     this.disposeZoomHud();
     this.closePageOptionsMenu();
     this.closeTagPopover();
     this.clearFastPagingRail();
     this.clearRenderQuality();
+    if (this.pdfIdleRerasterTimer !== undefined) globalThis.clearTimeout(this.pdfIdleRerasterTimer);
+    this.pdfIdleRerasterTimer = undefined;
     this.finishPointerInput(false);
     this.clearSelection();
     this.closeLassoSettings();
@@ -423,10 +471,14 @@ export class PdfInkView extends InkWritingView {
     // layoutPage already switches and updates the visible ink tiles.
     this.renderAll(false);
     await this.renderPdfPage();
-    if (generation === this.loadGeneration && file.stat?.mtime !== sourceMtime) await this.checkSourcePdfRevision();
+    if (generation !== this.loadGeneration) return;
+    this.pdfNavigationReady = true;
+    this.searchPanel?.refresh();
+    if (file.stat?.mtime !== sourceMtime) await this.checkSourcePdfRevision();
   }
 
   async onUnloadFile(_file: TFile): Promise<void> {
+    this.resetPdfSearch();
     this.disposeStickyNotes();
     this.finishPointerInput(false);
     this.clearSelection();
@@ -900,6 +952,9 @@ export class PdfInkView extends InkWritingView {
 
     const docGroup = this.addToolbarSection(toolbar, "Document");
     this.buildReadingModeButton(docGroup);
+    this.addTrackedIconButton(docGroup, "search", "search", "Find in PDF", () => this.openPdfSearch());
+    this.toolbarButtons.get("search")?.setAttribute("aria-expanded", "false");
+    this.toolbarButtons.get("search")?.setAttribute("aria-keyshortcuts", "Control+F Meta+F");
     this.addTrackedIconButton(docGroup, "add-page", "plus", "Add page", (event) => {
       if (this.sidecar) this.openPageInsertMenu(event, this.noteIndex, this.sidecar.notePages.length,
         (index) => this.addBlankPage(index));
@@ -952,6 +1007,7 @@ export class PdfInkView extends InkWritingView {
    */
   private buildPageRail(body: HTMLElement): void {
     const rail = body.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "PDF pages" } });
+    isolateRailTouchGestures(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     this.pageRail = rail;
@@ -1018,6 +1074,17 @@ export class PdfInkView extends InkWritingView {
     // page management; they hide thumbnails without touching the model.
     this.railFilterButtons.ink?.setAttribute("aria-pressed", String(this.railFilters.ink));
     this.railFilterButtons.tagged?.setAttribute("aria-pressed", String(this.railFilters.tagged));
+    if (this.isFastPagingRailOpen()) {
+      // Paging burst: only the active marker and the readout move per flip.
+      // Badges and filters cannot change mid-flip, and the full per-button
+      // loop (four setAttribute calls, badge paint, filter predicate per
+      // page) is the kind of per-flip DOM churn the flip animation competes
+      // with; the collapse hand-back runs the full refresh.
+      this.thumbButtons.forEach((button, index) => button.toggleClass("is-active", index === this.noteIndex));
+      if (this.railCount) this.railCount.textContent = `${this.noteIndex + 1} / ${count}`;
+      this.followWheelPageThumb();
+      return;
+    }
     let visibleCount = 0;
     this.thumbButtons.forEach((button, index) => {
       const pageId = pages?.[index]?.id;
@@ -1085,6 +1152,9 @@ export class PdfInkView extends InkWritingView {
     this.fastPagingRailBorrowed = false;
     this.root?.addClass("ink-rail-hidden");
     this.scheduleRailResizeSettle();
+    // The burst took the light per-flip rail path; restore badges, filters
+    // and the full button state once the burst hands the rail back.
+    this.refreshPageRail();
   }
 
   private rebuildRailButtons(count: number): void {
@@ -1705,6 +1775,122 @@ export class PdfInkView extends InkWritingView {
     return source && this.pdfDoc ? { ...source, id: `pdfp-${this.noteIndex}`, sourceIndex: this.noteIndex } : null;
   }
 
+  openPdfSearch(query?: string): void {
+    this.textLayer?.clearSelection();
+    this.searchPanel?.open(query);
+  }
+
+  /** The document proxy already loaded for the canvas also owns text extraction. */
+  private pdfSearchSource(doc: PdfJsDocument): PdfSearchSource {
+    return { pageCount: doc.numPages, readPage: (sourceIndex) => this.readPdfText(doc, sourceIndex) };
+  }
+
+  private readPdfText(doc: PdfJsDocument, sourceIndex: number): Promise<PdfTextPage | null> {
+    const extract = async () => {
+      const page = await doc.getPage(sourceIndex + 1);
+      const content = await page.getTextContent?.();
+      return content ? new PdfTextPage(content, page.getViewport({ scale: 1 })) : null;
+    };
+    if (doc !== this.pdfDoc) return extract();
+    const existing = this.textPages.get(sourceIndex);
+    if (existing) this.textPages.delete(sourceIndex);
+    const text = existing ?? extract().catch((error) => {
+      if (this.textPages.get(sourceIndex) === text) this.textPages.delete(sourceIndex);
+      throw error;
+    });
+    this.textPages.set(sourceIndex, text);
+    if (this.textPages.size > 32) {
+      const oldest = this.textPages.keys().next().value;
+      if (oldest !== undefined) this.textPages.delete(oldest);
+    }
+    return text;
+  }
+
+  private async openPdfSearchSource(file: TFile, signal: AbortSignal): Promise<PdfSearchSource> {
+    const open = this.app.workspace.getLeavesOfType(VIEW_TYPE_PDF_INK).map((leaf) => leaf.view)
+      .find((view): view is PdfInkView => view instanceof PdfInkView && view.file === file && !!view.pdfDoc);
+    if (open?.pdfDoc) return open.pdfSearchSource(open.pdfDoc);
+    const bytes = await this.app.vault.readBinary(file);
+    const library = this.pdfjs ?? (await loadPdfJs()) as PdfJsLib;
+    if (signal.aborted) throw new Error("PDF search cancelled");
+    const task = library.getDocument({ data: bytes });
+    let closing: Promise<void> | undefined;
+    const close = () => closing ??= task.destroy?.() ?? task.promise.then((doc) => doc.destroy());
+    const stop = () => { void close().catch(() => undefined); };
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      const doc = await task.promise;
+      return { ...this.pdfSearchSource(doc), close: () => {
+        signal.removeEventListener("abort", stop);
+        return close();
+      } };
+    } catch (error) {
+      signal.removeEventListener("abort", stop);
+      stop();
+      throw error;
+    }
+  }
+
+  private async revealPdfSearchResult(result: PdfSearchResult, query: string): Promise<void> {
+    if (result.path === this.file?.path) {
+      await this.showPdfSearchResult(result, query);
+      return;
+    }
+    const file = this.app.vault.getAbstractFileByPath(result.path);
+    if (!(file instanceof TFile) || file.extension.toLowerCase() !== "pdf") throw new Error("PDF no longer exists");
+    const view = await this.openSearchFile?.(file);
+    if (!view) throw new Error("Could not open PDF handwriting");
+    await view.showPdfSearchResult(result, query, true);
+  }
+
+  private async showPdfSearchResult(result: PdfSearchResult, query: string, openPanel = false): Promise<void> {
+    const doc = this.pdfDoc;
+    if (!doc || this.file?.path !== result.path) throw new Error("PDF is unavailable");
+    const request = ++this.searchNavigation;
+    const text = await this.readPdfText(doc, result.sourceIndex);
+    if (request !== this.searchNavigation || doc !== this.pdfDoc) return;
+    let verified = false;
+    for (const match of text?.find(query) ?? []) {
+      if (match.start > result.range.start) break;
+      if (match.start === result.range.start && match.end === result.range.end) { verified = true; break; }
+    }
+    if (!verified) {
+      throw new Error("PDF text changed after searching");
+    }
+    const index = this.sidecar ? this.sidecar.notePages.findIndex((page) => page.sourceIndex === result.sourceIndex) : result.sourceIndex;
+    if (index < 0) throw new Error("PDF page is unavailable");
+    if (!this.sidecar && !this.sourcePages[index]) {
+      const page = await doc.getPage(result.sourceIndex + 1);
+      if (request !== this.searchNavigation || doc !== this.pdfDoc) return;
+      this.sourcePages[index] = sourcePageGeometry(page);
+    }
+    if (openPanel) this.searchPanel?.open(query, true);
+    this.searchHighlight = result;
+    this.textLayer?.clearSelection();
+    if (index !== this.noteIndex) await this.explicitNavigateToPageIndex(index);
+    this.syncPdfTextLayer();
+    await this.textLayer?.revealMatch();
+  }
+
+  private syncPdfTextLayer(): void {
+    if (!this.textLayer) return;
+    const sourceIndex = this.currentNotePage()?.sourceIndex;
+    const hit = this.searchHighlight;
+    const match = hit && hit.sourceIndex === sourceIndex ? hit.range : undefined;
+    const source = (this.readingMode || match) && this.pdfDoc && sourceIndex !== undefined
+      ? this.readPdfText(this.pdfDoc, sourceIndex) : undefined;
+    this.textLayer.setPage(source, match);
+  }
+
+  private resetPdfSearch(): void {
+    this.searchNavigation++;
+    this.pdfNavigationReady = false;
+    this.searchHighlight = undefined;
+    this.searchPanel?.close();
+    this.textPages.clear();
+    this.textLayer?.setPage(undefined);
+  }
+
   private rotatedSize(page: PdfSidecarNotePage | null): { width: number; height: number } {
     if (!page) return { width: 595.28, height: 841.89 };
     const rotated = page.rotation === 90 || page.rotation === 270;
@@ -1740,6 +1926,7 @@ export class PdfInkView extends InkWritingView {
       width: `${this.pageBaseWidth * this.zoom}px`,
       height: `${this.pageBaseHeight * this.zoom}px`,
     });
+    this.syncPdfTextLayer();
     // The overlay/tile coordinate space must be the PAGE BOX at zoom 1, not
     // the PDF's point size: every ink mapping (viewport crop, overlay
     // transforms, tiles, modeler) assumes one logical unit == one box pixel,
@@ -1913,6 +2100,8 @@ export class PdfInkView extends InkWritingView {
   }
 
   protected onReadingModeChanged(): void {
+    this.textLayer?.clearSelection();
+    this.syncPdfTextLayer();
     this.destroySwipeStage();
     this.touchGesture = null;
     this.root?.toggleClass("ink-pdf-editing", !this.readingMode);
@@ -1956,8 +2145,20 @@ export class PdfInkView extends InkWritingView {
     }
     this.updateViewport(true);
     // Fast paging rasterized the page at the motion tier; the stationary
-    // pass sharpens it only when the raster lags the full budget.
-    if (this.pdfRasterTier !== "idle") void this.renderPdfPage();
+    // pass sharpens it only when the raster lags the full budget. The
+    // full-budget re-raster is the heaviest stationary job, so it waits a
+    // beat behind the tile refine and only runs while the view is still
+    // idle - stacking both in one instant is the hitch felt right after a
+    // paging burst stops.
+    if (this.pdfRasterTier !== "idle") {
+      if (this.pdfIdleRerasterTimer !== undefined) globalThis.clearTimeout(this.pdfIdleRerasterTimer);
+      this.pdfIdleRerasterTimer = globalThis.setTimeout(() => {
+        this.pdfIdleRerasterTimer = undefined;
+        if (!this.viewReady || this.flipSettling) return;
+        if (this.renderQuality.tier(performance.now()) !== "idle") return;
+        if (this.pdfRasterTier !== "idle") void this.renderPdfPage();
+      }, PDF_IDLE_RERASTER_DELAY_MS);
+    }
   }
 
   protected onInputStarting(): void { this.finishDesktopZoom(); }
@@ -2052,7 +2253,7 @@ export class PdfInkView extends InkWritingView {
     const ink = stage.createEl("canvas", { cls: "ink-swipe-canvas" });
     const logicalWidth = Math.max(1, Math.round(baseWidth * 64) / 64);
     const logicalHeight = Math.max(1, Math.round(baseWidth * display.height / display.width * 64) / 64);
-    const resolution = canvasResolution(logicalWidth, logicalHeight, window.devicePixelRatio || 1, zoom, SWIPE_PREVIEW_BUDGET);
+    const resolution = canvasResolution(logicalWidth, logicalHeight, this.renderDensityTarget(zoom), 1, SWIPE_PREVIEW_BUDGET);
     ink.width = resolution.width; ink.height = resolution.height;
     const ctx = ink.getContext("2d");
     if (ctx) {
@@ -2061,7 +2262,7 @@ export class PdfInkView extends InkWritingView {
       if (page) {
         const preview = { page, width: logicalWidth, height: logicalHeight,
           viewport: { x: 0, y: 0, width: logicalWidth, height: logicalHeight },
-          density: (window.devicePixelRatio || 1) * zoom };
+          density: this.renderDensityTarget(zoom) };
         const paint = (drawInk: boolean) => paintPageImages(this.imageLibrary, ink, page,
           (context) => context.clearRect(0, 0, ink.width, ink.height), (context) => {
             context.setTransform(ink.width / logicalWidth, 0, 0, ink.height / logicalHeight, 0, 0);
@@ -2091,7 +2292,7 @@ export class PdfInkView extends InkWritingView {
     if (!notePage || notePage.sourceIndex === undefined || !this.pdfDoc) return;
     // The prewarm cache makes the flip instant when it holds the page.
     const resolution = canvasResolution(parseFloat(stage.style.width), parseFloat(stage.style.height),
-      window.devicePixelRatio || 1, 1, SWIPE_PREVIEW_BUDGET);
+      this.renderDensityTarget(1), 1, SWIPE_PREVIEW_BUDGET);
     const pending = this.pendingNeighbourRenders.get(index);
     if (pending?.token === this.prewarmToken) await pending.promise;
     if (!stage.isConnected) return;
@@ -2159,7 +2360,10 @@ export class PdfInkView extends InkWritingView {
       page = await this.pdfDoc.getPage(notePage.sourceIndex + 1);
       if (token !== this.prewarmToken || this.neighbourCache.has(index)) return this.neighbourCache.get(index) ?? null;
       const size = this.swipePageSize(notePage);
-      const resolution = canvasResolution(size.width, size.height, window.devicePixelRatio || 1, 1,
+      // Preview rasters follow the adaptive tier: paging at speed only needs
+      // the 1:1 legibility floor, and the landed page reuses a cached
+      // same-density neighbour instead of re-rendering.
+      const resolution = canvasResolution(size.width, size.height, this.renderDensityTarget(1), 1,
         SWIPE_PREVIEW_BUDGET);
       const scale = resolution.width / page.getViewport({ scale: 1 }).width;
       buffer = document.createElement("canvas");
@@ -2438,6 +2642,7 @@ export class PdfInkView extends InkWritingView {
   }
 
   private resetViewState(): void {
+    this.resetPdfSearch();
     const previousPdfDoc = this.pdfDoc;
     this.finishDesktopZoom(false);
     this.prewarmToken += 1;

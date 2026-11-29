@@ -21,6 +21,7 @@ async function expectRailControlsToStayFixed(page: Page): Promise<void> {
   const rail = page.locator(".ink-page-rail");
   const list = rail.locator(".ink-rail-thumbs");
   await expect(list.locator(".ink-page-thumb")).toHaveCount(24);
+  await rail.evaluate((element) => Promise.allSettled(element.getAnimations().map((animation) => animation.finished)));
   const before = await rail.evaluate((element) => {
     const top = (selector: string) => element.querySelector<HTMLElement>(selector)!.getBoundingClientRect().top;
     return {

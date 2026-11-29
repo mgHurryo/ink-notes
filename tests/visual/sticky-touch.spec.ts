@@ -139,6 +139,10 @@ for (const tool of ["Pen", "Highlight"]) for (const motion of ["vertical", "hori
     v.state.highlighter.opacity = 1;
   });
   await expect(page.locator(".ink-size-popover")).toBeHidden();
+  if (mode === "ink" && motion === "vertical") await page.evaluate(() => {
+    const v = (window as any).__inkNotesPreview.view;
+    v.desktopZoom(1.25 / v.zoom); v.finishDesktopZoom?.(); v.inputScroller().scrollTop = 0;
+  });
   if (motion === "zoomed horizontal") await page.evaluate(() => {
     const v = (window as any).__inkNotesPreview.view, note = v.currentPage().stickyNotes[0];
     v.changeSticky(note, { ...note, x: .6, width: .25, height: .2 });

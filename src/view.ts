@@ -39,7 +39,7 @@ export {
   distance,
 } from "./ink-geometry";
 import { canvasResolution, drawInkStroke, scaledStroke, STROKE_WIDTH_REFERENCE } from "./rendering";
-import { applyStoredRailWidth, mountRailResizer } from "./rail-resizer";
+import { applyStoredRailWidth, isolateRailTouchGestures, mountRailResizer } from "./rail-resizer";
 import {
   RailTagFilters,
   openTagPopover,
@@ -92,6 +92,7 @@ export class InkView extends InkWritingView {
   private pageIndex = 0;
   private root!: HTMLElement;
   private pageBaseWidth = 1;
+  private pageRuleWidth = 1;
   private pageBaseHeight = 1;
   private pageElement!: HTMLElement;
   private pageExtent!: HTMLElement;
@@ -153,7 +154,13 @@ export class InkView extends InkWritingView {
     this.root.empty();
     this.root.addClass("ink-notes-view");
     this.root.addClass("ink-rail-hidden");
-    this.root.setAttribute("aria-label", "Ink Notes");
+    // Obsidian turns hovered aria-labels into tooltips. Name this region
+    // without making the entire writing surface a tooltip target.
+    this.root.removeAttribute("aria-label");
+    this.root.setAttribute("role", "region");
+    this.root.setAttribute("aria-labelledby", this.root.createSpan({
+      cls: "ink-notebook-name", text: "Ink Notes", attr: { id: newId("ink-notebook-region") },
+    }).id);
     this.root.createDiv({ cls: "ink-toolbar", attr: { role: "toolbar", "aria-label": "Ink tools" } });
     this.root.createSpan({ cls: "ink-page-status", attr: { "aria-live": "polite" } });
     this.renderToolbar();
@@ -446,6 +453,7 @@ export class InkView extends InkWritingView {
   private renderCanvas(): void {
     const workspace = this.root.createDiv({ cls: "ink-workspace" });
     const rail = workspace.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "Notebook pages" } });
+    isolateRailTouchGestures(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     applyStoredRailWidth(rail);
@@ -830,7 +838,7 @@ export class InkView extends InkWritingView {
       // Draw as a true miniature of the page: strokes (already normalized to
       // the page box) keep their size relative to the paper, so a 4 px nib is
       // 4/980ths of the thumbnail width, not 4 hair-unfriendly pixels.
-      const scale = width / Math.max(1, this.pageBaseWidth);
+      const scale = width / this.pageRuleWidth;
       // The paper ruling lives in the same document space; scale the
       // background cells so the thumbnail shows the page's real line count
       // instead of a sparse re-flow.
@@ -1232,11 +1240,13 @@ export class InkView extends InkWritingView {
     });
     this.clipSwipeStageToDestination(stage, targetLeft, targetTop, width, height,
       this.pageScroller.clientWidth, this.pageScroller.clientHeight);
-    stage.style.setProperty("--ink-page-scale", String(previewZoom));
+    stage.style.setProperty("--ink-page-scale", String(width / this.pageRuleWidth));
     this.swipeStage = stage;
     if (insert) { this.showPageInsertPreview(stage, side); return; }
     const canvas = stage.createEl("canvas", { cls: "ink-swipe-canvas" });
-    const resolution = canvasResolution(this.canvasLogicalWidth, this.canvasLogicalHeight, window.devicePixelRatio || 1, previewZoom, SWIPE_PREVIEW_RESIZE_BUDGET);
+    // The swipe preview follows the adaptive tier: paging at speed only
+    // needs the 1:1 legibility floor for the neighboring page raster.
+    const resolution = canvasResolution(this.canvasLogicalWidth, this.canvasLogicalHeight, this.renderDensityTarget(previewZoom), 1, SWIPE_PREVIEW_RESIZE_BUDGET);
     canvas.width = resolution.width;
     canvas.height = resolution.height;
     const ctx = canvas.getContext("2d");
@@ -1954,12 +1964,19 @@ export class InkView extends InkWritingView {
     const paddingLeft = parseFloat(style.paddingLeft) || 0;
     const paddingRight = parseFloat(style.paddingRight) || 0;
     const availableWidth = Math.max(1, this.pageScroller.clientWidth - paddingLeft - paddingRight);
-    // The page box cap IS the stroke-width reference: brush sizes are authored
-    // against this canvas width (STROKE_WIDTH_REFERENCE), so changing one
-    // changes the on-screen meaning of a stored nib. Keep them one constant.
-    const width = Math.min(STROKE_WIDTH_REFERENCE, availableWidth);
+    const availableHeight = this.pageScroller.clientHeight - (parseFloat(style.paddingTop) || 0)
+      - (parseFloat(style.paddingBottom) || 0);
+    const aspect = this.notebook.pageHeight / this.notebook.pageWidth;
+    const ruleWidth = Math.min(STROKE_WIDTH_REFERENCE, availableWidth);
+    const input = this.pageScroller.ownerDocument?.activeElement;
+    const inlineEditing = input?.matches(".ink-sticky-inline-input") && this.pageScroller.contains(input);
+    // The software keyboard should scroll the page into view without shrinking it.
+    const width = inlineEditing && ruleWidth === this.pageRuleWidth && this.pageBaseWidth > 1
+      ? this.pageBaseWidth
+      : Math.min(ruleWidth, availableHeight > 0 ? availableHeight / aspect : ruleWidth);
+    this.pageRuleWidth = ruleWidth;
     const horizontalGutter = Math.max(0, (availableWidth - width) / 2);
-    const height = width * this.notebook.pageHeight / this.notebook.pageWidth;
+    const height = width * aspect;
     this.pageBaseWidth = width;
     this.pageBaseHeight = height;
     const displayWidth = width * this.zoom;
@@ -1983,7 +2000,7 @@ export class InkView extends InkWritingView {
       // device pixels to still the lines while zooming; that kept the cells
       // near-constant on screen while the page box grew, so zooming visibly
       // re-flowed the ruling to a different line count.)
-      const pageScale = String(renderZoom);
+      const pageScale = String(width * renderZoom / ruleWidth);
       if (typeof this.pageElement.style.getPropertyValue !== "function"
         || this.pageElement.style.getPropertyValue("--ink-page-scale") !== pageScale) {
         this.pageElement.style.setProperty("--ink-page-scale", pageScale);
