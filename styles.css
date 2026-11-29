@@ -143,8 +143,6 @@
   stroke-width: 1.7;
 }
 
-.ink-button-text { display: none; white-space: nowrap; }
-
 :is(.ink-toolbar, .ink-pdf-toolbar) .ink-tool-button.is-active {
   border-color: var(--ink-accent);
   background: var(--ink-accent);
@@ -789,6 +787,8 @@
   padding: 14px 12px 24px;
   overflow: hidden;
   overflow-x: hidden;
+  touch-action: pan-y;
+  overscroll-behavior-x: none;
   border-right: 1px solid var(--ink-border);
   background: var(--ink-panel);
   scrollbar-width: thin;
@@ -868,6 +868,7 @@
   row-gap: 30px;
   overflow-x: hidden;
   overflow-y: auto;
+  touch-action: pan-y;
   overscroll-behavior: contain;
   scrollbar-width: thin;
 }
@@ -1136,23 +1137,13 @@
 .ink-page-thumb-number { position: absolute; z-index: 2; right: 7px; bottom: 5px; color: #555; font-size: 11px; font-variant-numeric: tabular-nums; }
 .ink-page-thumb-title { position: absolute; top: calc(100% + 10px); left: 0; width: 100%; overflow: hidden; color: var(--ink-muted); font-size: 11px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 
-.ink-page-status {
+.ink-page-status, .ink-notebook-name {
   position: absolute;
   width: 1px;
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
-}
-
-@container ink-editor (min-width: 1000px) {
-  .ink-toolbar .ink-tool-button {
-    flex-basis: auto;
-    width: auto;
-    padding-inline: 10px;
-    gap: 6px;
-  }
-  .ink-toolbar .ink-tool-button .ink-button-text { display: inline; }
 }
 
 @container ink-editor (max-width: 760px) {
@@ -1215,7 +1206,9 @@
   .ink-notes-view *::before,
   .ink-notes-view *::after {
     scroll-behavior: auto !important;
-    transition-duration: .01ms !important;
+    /* A nonzero wildcard duration also animates otherwise immediate paper
+       geometry, invalidating the zoom anchor before layout has caught up. */
+    transition-duration: 0s !important;
     animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
   }
@@ -1463,6 +1456,16 @@
   justify-self: end;
   margin: 0;
   border: 0;
+}
+
+@media (any-pointer: coarse) {
+  @container ink-editor (min-width: 820px) {
+    .ink-notes-view:not(.ink-reading) .ink-toolbar {
+      grid-template-columns: auto auto auto;
+      justify-content: center;
+      column-gap: 12px;
+    }
+  }
 }
 
 @container ink-editor (max-width: 660px) {

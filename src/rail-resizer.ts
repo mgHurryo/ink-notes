@@ -10,6 +10,14 @@ export const RAIL_WIDTH_STORAGE_KEY = "ink-page-rail-width";
  *  seeds it, and a completed drag finally clears them. */
 const LEGACY_RAIL_WIDTH_KEYS = ["ink-notes-page-rail-width", "ink-pdf-page-rail-width"];
 
+/** Keep Obsidian's workspace swipe handlers off the rail while leaving native
+ * vertical scrolling, taps, and the resize handle's pointer capture intact. */
+export function isolateRailTouchGestures(rail: HTMLElement): void {
+  for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+    rail.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
+  }
+}
+
 function storedRailWidth(): number | null {
   try {
     for (const key of [RAIL_WIDTH_STORAGE_KEY, ...LEGACY_RAIL_WIDTH_KEYS]) {

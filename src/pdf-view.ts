@@ -28,7 +28,7 @@ import { parseStoredJson } from "./storage-codec";
 import { PdfExportError, exportHandwrittenPdf, exportPathFor, sidecarHasInk } from "./pdf-export";
 import { PdfTabTakeover, hasNativeNavigation } from "./pdf-takeover";
 import { paintPageImages } from "./image-library";
-import { applyStoredRailWidth, mountRailResizer } from "./rail-resizer";
+import { applyStoredRailWidth, isolateRailTouchGestures, mountRailResizer } from "./rail-resizer";
 import {
   RailTagFilters,
   openTagPopover,
@@ -958,6 +958,7 @@ export class PdfInkView extends InkWritingView {
    */
   private buildPageRail(body: HTMLElement): void {
     const rail = body.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "PDF pages" } });
+    isolateRailTouchGestures(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     this.pageRail = rail;

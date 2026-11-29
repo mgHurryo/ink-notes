@@ -29451,17 +29451,21 @@ var InkWritingView = class extends import_obsidian7.FileView {
     const gesture = this.touchGesture;
     if (!gesture || gesture.axis !== "x") return;
     if (Array.from(event.touches).some((touch) => touch.identifier === gesture.ids[0])) return;
-    const width = this.inputScroller().clientWidth;
     const travel = gesture.dragX;
     const releaseTime = typeof event.timeStamp === "number" ? event.timeStamp : gesture.lastT;
     const fling = releaseTime - gesture.lastT < 100 && gesture.velocity * travel > 0 && Math.abs(gesture.velocity) > 0.35 && Math.abs(travel) > 24;
-    const crossed = Math.abs(travel) > width * 0.35;
+    const crossed = Math.abs(travel) > this.pageSwipeThreshold();
     const delta = this.activePointerId !== null ? 0 : fling || crossed ? travel > 0 ? -1 : 1 : 0;
     if (this.flipSettling) {
       if (delta !== 0) this.queuePageSwipeDelta(delta);
     } else {
       this.swipeSettle(delta, travel);
     }
+  }
+  pageSwipeThreshold() {
+    const viewportWidth = this.inputScroller().clientWidth;
+    const pageWidth = this.inputRect().width;
+    return Math.min(viewportWidth, pageWidth > 0 ? pageWidth : viewportWidth) * 0.35;
   }
   /** Cancels an in-flight page-flip drag (spring back, no flip). */
   cancelPageFlip() {
@@ -30054,8 +30058,7 @@ var InkWritingView = class extends import_obsidian7.FileView {
     (_a = this.inputScroller()) == null ? void 0 : _a.classList.remove("ink-panning");
     if ((pan == null ? void 0 : pan.mode) === "swipe") {
       const travel = pan.x - pan.startX;
-      const threshold = this.inputScroller().clientWidth * 0.35;
-      const delta = commit && this.activePointerId === null && Math.abs(travel) >= threshold ? travel > 0 ? -1 : 1 : 0;
+      const delta = commit && this.activePointerId === null && Math.abs(travel) >= this.pageSwipeThreshold() ? travel > 0 ? -1 : 1 : 0;
       if (delta !== 0 && !this.queuePageSwipeDelta(delta)) this.swipeSettle(delta, travel);
       else if (delta === 0 && !this.flipSettling) this.swipeSettle(0, travel);
     }
@@ -32765,6 +32768,11 @@ var RAIL_MIN_WIDTH = 150;
 var RAIL_MAX_WIDTH = 420;
 var RAIL_WIDTH_STORAGE_KEY = "ink-page-rail-width";
 var LEGACY_RAIL_WIDTH_KEYS = ["ink-notes-page-rail-width", "ink-pdf-page-rail-width"];
+function isolateRailTouchGestures(rail) {
+  for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+    rail.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
+  }
+}
 function storedRailWidth() {
   try {
     for (const key of [RAIL_WIDTH_STORAGE_KEY, ...LEGACY_RAIL_WIDTH_KEYS]) {
@@ -34580,6 +34588,7 @@ var InkView = class extends InkWritingView {
     this.notebook = createNotebook();
     this.pageIndex = 0;
     this.pageBaseWidth = 1;
+    this.pageRuleWidth = 1;
     this.pageBaseHeight = 1;
     this.syncing = false;
     this.saveRequested = false;
@@ -34634,7 +34643,13 @@ var InkView = class extends InkWritingView {
     this.root.empty();
     this.root.addClass("ink-notes-view");
     this.root.addClass("ink-rail-hidden");
-    this.root.setAttribute("aria-label", "Ink Notes");
+    this.root.removeAttribute("aria-label");
+    this.root.setAttribute("role", "region");
+    this.root.setAttribute("aria-labelledby", this.root.createSpan({
+      cls: "ink-notebook-name",
+      text: "Ink Notes",
+      attr: { id: newId("ink-notebook-region") }
+    }).id);
     this.root.createDiv({ cls: "ink-toolbar", attr: { role: "toolbar", "aria-label": "Ink tools" } });
     this.root.createSpan({ cls: "ink-page-status", attr: { "aria-live": "polite" } });
     this.renderToolbar();
@@ -34922,6 +34937,7 @@ var InkView = class extends InkWritingView {
   renderCanvas() {
     const workspace = this.root.createDiv({ cls: "ink-workspace" });
     const rail = workspace.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "Notebook pages" } });
+    isolateRailTouchGestures(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     applyStoredRailWidth(rail);
@@ -35305,7 +35321,7 @@ var InkView = class extends InkWritingView {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
-      const scale = width / Math.max(1, this.pageBaseWidth);
+      const scale = width / this.pageRuleWidth;
       const paper = (_b = canvas.closest(".ink-page-thumb")) == null ? void 0 : _b.querySelector(".ink-page-thumb-paper");
       if (paper) paper.style.setProperty("--ink-page-scale", String(scale));
       let paintPass = 0;
@@ -35702,7 +35718,7 @@ var InkView = class extends InkWritingView {
       this.pageScroller.clientWidth,
       this.pageScroller.clientHeight
     );
-    stage.style.setProperty("--ink-page-scale", String(previewZoom));
+    stage.style.setProperty("--ink-page-scale", String(width / this.pageRuleWidth));
     this.swipeStage = stage;
     if (insert) {
       this.showPageInsertPreview(stage, side);
@@ -36494,19 +36510,25 @@ page: ${this.currentPage().id}
    *  control points. Skipped while the popover has no layout (it is built
    *  display:none and drawn when opened). */
   layoutPage() {
-    var _a;
+    var _a, _b;
     const style = getComputedStyle(this.pageScroller);
     const paddingLeft = parseFloat(style.paddingLeft) || 0;
     const paddingRight = parseFloat(style.paddingRight) || 0;
     const availableWidth = Math.max(1, this.pageScroller.clientWidth - paddingLeft - paddingRight);
-    const width = Math.min(STROKE_WIDTH_REFERENCE, availableWidth);
+    const availableHeight = this.pageScroller.clientHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
+    const aspect = this.notebook.pageHeight / this.notebook.pageWidth;
+    const ruleWidth = Math.min(STROKE_WIDTH_REFERENCE, availableWidth);
+    const input = (_a = this.pageScroller.ownerDocument) == null ? void 0 : _a.activeElement;
+    const inlineEditing = (input == null ? void 0 : input.matches(".ink-sticky-inline-input")) && this.pageScroller.contains(input);
+    const width = inlineEditing && ruleWidth === this.pageRuleWidth && this.pageBaseWidth > 1 ? this.pageBaseWidth : Math.min(ruleWidth, availableHeight > 0 ? availableHeight / aspect : ruleWidth);
+    this.pageRuleWidth = ruleWidth;
     const horizontalGutter = Math.max(0, (availableWidth - width) / 2);
-    const height = width * this.notebook.pageHeight / this.notebook.pageWidth;
+    const height = width * aspect;
     this.pageBaseWidth = width;
     this.pageBaseHeight = height;
     const displayWidth = width * this.zoom;
     const displayHeight = height * this.zoom;
-    const renderZoom = (_a = this.pinchRenderZoom) != null ? _a : this.zoom;
+    const renderZoom = (_b = this.pinchRenderZoom) != null ? _b : this.zoom;
     const left = horizontalGutter + "px";
     const pageWidth = width * renderZoom + "px";
     const pageHeight = height * renderZoom + "px";
@@ -36514,7 +36536,7 @@ page: ${this.currentPage().id}
     if (this.pageElement.style.width !== pageWidth) this.pageElement.style.width = pageWidth;
     if (this.pageElement.style.height !== pageHeight) this.pageElement.style.height = pageHeight;
     if (typeof this.pageElement.style.setProperty === "function") {
-      const pageScale = String(renderZoom);
+      const pageScale = String(width * renderZoom / ruleWidth);
       if (typeof this.pageElement.style.getPropertyValue !== "function" || this.pageElement.style.getPropertyValue("--ink-page-scale") !== pageScale) {
         this.pageElement.style.setProperty("--ink-page-scale", pageScale);
       }
@@ -38326,6 +38348,7 @@ var PdfInkView = class extends InkWritingView {
    */
   buildPageRail(body) {
     const rail = body.createDiv({ cls: "ink-page-rail", attr: { "aria-label": "PDF pages" } });
+    isolateRailTouchGestures(rail);
     rail.addEventListener("click", (event) => this.claimFastPagingRailFromSelection(event), true);
     rail.addEventListener("keydown", (event) => this.claimFastPagingRailFromSelection(event), true);
     this.pageRail = rail;
